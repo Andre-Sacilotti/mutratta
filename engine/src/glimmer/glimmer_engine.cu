@@ -1201,6 +1201,8 @@ struct DeviceWorkspace {
     int32_t* d_prefill_slot_ids = nullptr; // [kMaxChunk] paged prefill slot ids
     int32_t* d_prefill_slot_pos = nullptr; // [kMaxChunk] paged prefill positions
     int32_t* d_batch_argmax = nullptr;   // [64] fixed decode argmax output
+    int32_t* d_batch_accept = nullptr;   // [64] suffix/ze verify accept flags (paged)
+    int32_t* d_batch_draft  = nullptr;   // [64] paged row token ids for ze verify
 
     // Split-KV + TC16 Split-K scratch
     float* kv_part_o = nullptr;
@@ -1419,6 +1421,7 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
 }
 
 struct BatchSlotRuntime {
+    std::unique_ptr<SuffixDrafter> suffix;
     bool active = false;
     int pos = 0;
     int generated = 0;
@@ -2147,8 +2150,15 @@ struct GlimmerEngine::Impl {
 
     void wait_h_emb() {
         if (!h_emb_busy) return;
-        GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
+        if (h_emb_busy_dev < 0) {
+            for (int d = 0; d < model.num_gpus; ++d) {
+                GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[d].ev_emb_h2d.get()));
+            }
+        } else {
+            GLIMMER_CUDA_CHECK(cudaEventSynchronize(ws[h_emb_busy_dev].ev_emb_h2d.get()));
+        }
         h_emb_busy = false;
+        h_emb_busy_dev = 0;
     }
 
     void wait_h_tok() {
@@ -2296,8 +2306,8 @@ struct GlimmerEngine::Impl {
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
         }
-        if (parallel_slots > 1 && opts.gpus > 1) {
-            throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
+        if (parallel_slots > 1 && opts.gpus > 1 && opts.tp_mode != 1) {
+            throw std::runtime_error("Multi-request continuous batching (--parallel > 1) on 2 GPUs requires --tp 1");
         }
         // Match T=1 and T=16 Global KV split count (32) on <= 32K contexts for tighter greedy parity.
         kv_splits_t1 = flags.has_kv_splits_t1
@@ -2518,10 +2528,10 @@ struct GlimmerEngine::Impl {
         load_opts.tiles70_sm70 = volta_tiles70;
         // Decide 2-GPU Tensor Parallelism (`--tp 1` or auto on identical 2x sm_120 without CPU FFN split).
         bool want_tp = false;
-        if (opts.gpus == 2 && parallel_slots == 1 && opts.split_layer == 0) {
+        if (opts.gpus == 2 && opts.split_layer == 0) {
             if (opts.tp_mode == 1) {
                 want_tp = true;
-            } else if (opts.tp_mode < 0 && plan.total_cpu_ffn_bytes == 0) {
+            } else if (parallel_slots == 1 && opts.tp_mode < 0 && plan.total_cpu_ffn_bytes == 0) {
                 cudaDeviceProp p0{}, p1{};
                 if (cudaGetDeviceProperties(&p0, 0) == cudaSuccess &&
                     cudaGetDeviceProperties(&p1, 1) == cudaSuccess &&
@@ -2704,7 +2714,7 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        paged_batch_active = (parallel_slots > 1 && model.num_gpus == 1);
+        paged_batch_active = (parallel_slots > 1 && (model.num_gpus == 1 || tp_active));
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
             batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
@@ -2908,9 +2918,9 @@ struct GlimmerEngine::Impl {
                         break;
                     }
                 }
-                const size_t target_pool = (model.num_gpus == 2 || !dev_has_iq)
-                                               ? (256ull * kMiB)
-                                               : (64ull * kMiB);
+                const size_t target_pool = (paged_batch_active || !dev_has_iq)
+                                               ? (64ull * kMiB)
+                                               : ((model.num_gpus == 2) ? (256ull * kMiB) : (64ull * kMiB));
                 size_t free_amp = 0, total_amp = 0;
                 if (cudaMemGetInfo(&free_amp, &total_amp) == cudaSuccess) {
                     if (free_amp >= 3072ull * kMiB && w.tile_deq_pool_bytes < target_pool) {
@@ -3095,10 +3105,9 @@ struct GlimmerEngine::Impl {
                 const size_t swa_layer_bytes = static_cast<size_t>(parallel_slots) *
                                                static_cast<size_t>(batch_swa_cap) * swa_row_bytes;
                 for (int l = 0; l < cfg.n_layers; ++l) {
-                    if (cfg.sw_pattern[l] != 0) {
-                        w.batch_swa_k[static_cast<size_t>(l)] = w.alloc<uint8_t>(swa_layer_bytes);
-                        w.batch_swa_v[static_cast<size_t>(l)] = w.alloc<uint8_t>(swa_layer_bytes);
-                    }
+                    if (cfg.sw_pattern[l] == 0) continue;
+                    w.batch_swa_k[static_cast<size_t>(l)] = w.alloc<uint8_t>(swa_layer_bytes);
+                    w.batch_swa_v[static_cast<size_t>(l)] = w.alloc<uint8_t>(swa_layer_bytes);
                 }
                 w.d_page_tables = w.alloc<int32_t>(static_cast<size_t>(parallel_slots) *
                                                    static_cast<size_t>(max_pages_per_slot));
@@ -3110,105 +3119,10 @@ struct GlimmerEngine::Impl {
                 w.d_prefill_slot_ids = w.alloc<int32_t>(static_cast<size_t>(kMaxChunk));
                 w.d_prefill_slot_pos = w.alloc<int32_t>(static_cast<size_t>(kMaxChunk));
                 w.d_batch_argmax     = w.alloc<int32_t>(64);
-
-                // Size global physical page pool cleanly across VRAM (layers 0..kv_resident-1)
-                // and zero-copy host-mapped RAM (layers kv_resident..n_global-1).
-                size_t free_b = 0, total_b = 0;
-                GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-                if (vram_cap_override_bytes > 0) {
-                    const uint64_t used_so_far = model.vram_bytes[d] + w.alloc_bytes;
-                    const uint64_t sim_free = (vram_cap_override_bytes > used_so_far)
-                                                  ? (vram_cap_override_bytes - used_so_far)
-                                                  : 0ull;
-                    free_b = std::min<size_t>(free_b, static_cast<size_t>(sim_free));
-                }
-                const uint64_t bytes_per_page_1layer = 2ull * 64ull * static_cast<uint64_t>(global_row_bytes);
-                const uint64_t bytes_per_page_all =
-                    static_cast<uint64_t>(std::max(1, n_global_layers)) * bytes_per_page_1layer;
-                uint64_t reserve_b = std::min<uint64_t>(
-                    plan.vram_safety_reserve_bytes,
-                    (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
-                if (plan.enable_bitplane_head &&
-                    model.output_weight.d_ptr != nullptr &&
-                    bphead::available(w.sm_major, w.sm_minor) &&
-                    bphead::supports_qtype(model.output_weight.qtype) &&
-                    bphead::is_beneficial_for_qtype(model.output_weight.qtype)) {
-                    const uint64_t bp_hold =
-                        static_cast<uint64_t>(bphead::BitplaneHead::estimate_bytes(cfg.n_embd, cfg.vocab_size)) +
-                        (1536ull << 20);
-                    const uint64_t min_shared_pages = static_cast<uint64_t>(
-                        std::max(max_pages_per_slot, parallel_slots * 64));
-                    if (static_cast<uint64_t>(free_b) > bp_hold + min_shared_pages * bytes_per_page_all) {
-                        reserve_b = std::max(reserve_b, bp_hold);
-                    }
-                }
-                const uint64_t avail_for_pages = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
-                const int64_t max_needed_pages =
-                    static_cast<int64_t>(parallel_slots) * static_cast<int64_t>(max_pages_per_slot);
-                const int64_t min_target_pages =
-                    std::min<int64_t>(max_needed_pages,
-                                      std::max<int64_t>(max_pages_per_slot, static_cast<int64_t>(parallel_slots) * 64));
-
-                int res_global = std::clamp(kv_resident_layers, 0, n_global_layers);
-                if (!can_map_host_kv) res_global = n_global_layers;
-                // Automatically spill more global layers to host-mapped RAM if VRAM cannot hold min_target_pages.
-                if (can_map_host_kv && res_global > 0) {
-                    const uint64_t vram_bpp = static_cast<uint64_t>(res_global) * bytes_per_page_1layer;
-                    if (static_cast<int64_t>(avail_for_pages / vram_bpp) < min_target_pages) {
-                        const uint64_t fit_layers =
-                            avail_for_pages / std::max<uint64_t>(1ull, static_cast<uint64_t>(min_target_pages) * bytes_per_page_1layer);
-                        res_global = std::min<int>(res_global, static_cast<int>(fit_layers));
-                    }
-                }
-                kv_resident_layers = res_global;
-
-                int64_t avail_pages = max_needed_pages;
-                if (res_global > 0) {
-                    const uint64_t vram_bpp = static_cast<uint64_t>(res_global) * bytes_per_page_1layer;
-                    avail_pages = std::min<int64_t>(avail_pages, static_cast<int64_t>(avail_for_pages / vram_bpp));
-                }
-                if (res_global < n_global_layers) {
-                    const uint64_t host_bpp = static_cast<uint64_t>(n_global_layers - res_global) * bytes_per_page_1layer;
-                    const uint64_t host_cap =
-                        (host_ram.usable_budget_bytes > plan.pinned_soft_reserve_bytes)
-                            ? (host_ram.usable_budget_bytes - plan.pinned_soft_reserve_bytes)
-                            : 0ull;
-                    const int64_t host_pages = static_cast<int64_t>(host_cap / std::max<uint64_t>(1ull, host_bpp));
-                    avail_pages = std::min<int64_t>(avail_pages, host_pages);
-                }
-                total_phys_pages = std::min(max_needed_pages, avail_pages);
-                if (total_phys_pages < parallel_slots) {
-                    throw std::runtime_error(
-                        "Insufficient free VRAM/RAM for paged global KV pool (need at least " +
-                        std::to_string(parallel_slots) + " pages, available " +
-                        std::to_string(avail_pages) + "; try --kv nvfp4 or --kv q4_1 or --kv-swa q8_0)");
-                }
-                kv_pool.init(total_phys_pages, parallel_slots, max_pages_per_slot, 64);
+                w.d_batch_accept     = w.alloc<int32_t>(64);
+                w.d_batch_draft      = w.alloc<int32_t>(64);
                 w.paged_global_k.assign(static_cast<size_t>(n_global_layers), nullptr);
                 w.paged_global_v.assign(static_cast<size_t>(n_global_layers), nullptr);
-                const size_t pool_layer_bytes = static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
-                for (int g = 0; g < n_global_layers; ++g) {
-                    if (g < res_global) {
-                        w.paged_global_k[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
-                        w.paged_global_v[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
-                    } else {
-                        uint8_t* hk = w.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
-                        uint8_t* hv = w.alloc_host_mapped_kv<uint8_t>(pool_layer_bytes, host_kv_pin_rem);
-                        if (!hk || !hv) {
-                            throw std::runtime_error("Host-mapped paged global KV allocation failed on global layer " +
-                                                     std::to_string(g));
-                        }
-                        w.paged_global_k[static_cast<size_t>(g)] = hk;
-                        w.paged_global_v[static_cast<size_t>(g)] = hv;
-                    }
-                }
-                const std::string resolved_spill_dir = resolve_default_kv_spill_dir(
-                    opts.kv_spill_dir, host_ram.total_physical_bytes, plan.global_kv_ssd_tier2_bytes);
-                tiered_kv.configure(
-                    static_cast<uint64_t>(total_phys_pages) * static_cast<uint64_t>(res_global) * bytes_per_page_1layer,
-                    static_cast<uint64_t>(total_phys_pages) * static_cast<uint64_t>(n_global_layers - res_global) * bytes_per_page_1layer,
-                    plan.global_kv_ssd_tier2_bytes,
-                    resolved_spill_dir.empty() ? std::string() : (resolved_spill_dir + "/glimmer_kv_manifest.bin"));
             } else {
                 if (d == 0) {
                     const std::string resolved_spill_dir = resolve_default_kv_spill_dir(
@@ -3296,6 +3210,79 @@ struct GlimmerEngine::Impl {
                     }
                 }
             }
+        }
+        if (paged_batch_active) {
+            const int n_kv_l = local_n_kv();
+            const size_t global_row_bytes = kv_row_bytes_for_mode(global_kv_mode, n_kv_l, cfg.head_dim);
+            const uint64_t bytes_per_page_1layer = 2ull * 64ull * static_cast<uint64_t>(global_row_bytes);
+            const int64_t max_needed_pages = static_cast<int64_t>(parallel_slots) * static_cast<int64_t>(max_pages_per_slot);
+            int64_t avail_pages = max_needed_pages;
+            for (int d = 0; d < model.num_gpus; ++d) {
+                int owned_global = 0;
+                for (int g = 0; g < n_global_layers; ++g) {
+                    int gl = -1;
+                    for (int l = 0; l < cfg.n_layers; ++l) {
+                        if (global_layer_idx[static_cast<size_t>(l)] == g) { gl = l; break; }
+                    }
+                    if (gl >= 0 && (tp_active || model.layers[static_cast<size_t>(gl)].device == d)) ++owned_global;
+                }
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                size_t free_b = 0, total_b = 0;
+                GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+                if (vram_cap_override_bytes > 0) {
+                    const uint64_t used_so_far = model.vram_bytes[d] + ws[d].alloc_bytes;
+                    const uint64_t sim_free = (vram_cap_override_bytes > used_so_far)
+                                                  ? (vram_cap_override_bytes - used_so_far) : 0ull;
+                    free_b = std::min<size_t>(free_b, static_cast<size_t>(sim_free));
+                }
+                const uint64_t paged_reserve = std::min<uint64_t>(
+                    plan.vram_safety_reserve_bytes, 256ull * kMiB);
+                const uint64_t reserve_b = std::min<uint64_t>(
+                    paged_reserve,
+                    (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
+                const uint64_t avail = (free_b > reserve_b) ? (free_b - reserve_b) : 0ull;
+                const uint64_t bpp = static_cast<uint64_t>(std::max(1, owned_global)) * bytes_per_page_1layer;
+                const int64_t pages_d = static_cast<int64_t>(avail / std::max<uint64_t>(1ull, bpp));
+                avail_pages = std::min(avail_pages, pages_d);
+            }
+            total_phys_pages = static_cast<int64_t>(std::min<int64_t>(max_needed_pages, avail_pages));
+            if (total_phys_pages < parallel_slots) {
+                throw std::runtime_error(
+                    "Insufficient free VRAM for paged global KV pool (need at least " +
+                    std::to_string(parallel_slots) + " pages, available " +
+                    std::to_string(avail_pages) + "; try --kv q4_1 or --kv-swa q8_0)");
+            }
+            if (total_phys_pages < max_pages_per_slot) {
+                std::fprintf(stderr, "[glimmer] warning: paged KV pool %lld pages < one slot max %d pages; per-slot context capped at %lld tokens\n",
+                             static_cast<long long>(total_phys_pages), max_pages_per_slot,
+                             static_cast<long long>(total_phys_pages) * 64ll);
+            }
+            kv_resident_layers = n_global_layers;
+            kv_pool.init(total_phys_pages, parallel_slots, max_pages_per_slot, 64);
+            const size_t pool_layer_bytes = static_cast<size_t>(total_phys_pages) * 64u * global_row_bytes;
+            for (int g = 0; g < n_global_layers; ++g) {
+                int gl = -1;
+                for (int l = 0; l < cfg.n_layers; ++l) {
+                    if (global_layer_idx[static_cast<size_t>(l)] == g) { gl = l; break; }
+                }
+                for (int d = 0; d < model.num_gpus; ++d) {
+                    if (!tp_active && gl >= 0 && model.layers[static_cast<size_t>(gl)].device != d) continue;
+                    auto& w = ws[d];
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                    w.paged_global_k[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
+                    w.paged_global_v[static_cast<size_t>(g)] = w.alloc<uint8_t>(pool_layer_bytes);
+                }
+            }
+            const std::string resolved_spill_dir = resolve_default_kv_spill_dir(
+                opts.kv_spill_dir, host_ram.total_physical_bytes, plan.global_kv_ssd_tier2_bytes);
+            const uint64_t total_pool_bytes =
+                static_cast<uint64_t>(total_phys_pages) * static_cast<uint64_t>(n_global_layers) * bytes_per_page_1layer;
+            tiered_kv.configure(total_pool_bytes, 0, plan.global_kv_ssd_tier2_bytes,
+                                resolved_spill_dir.empty() ? std::string() : (resolved_spill_dir + "/glimmer_kv_manifest.bin"));
+            std::fprintf(stderr, "[glimmer] paged pool: pages=%lld (%.0f MiB global KV), per-slot max=%d tokens\n",
+                         static_cast<long long>(total_phys_pages),
+                         static_cast<double>(total_pool_bytes) / (1024.0 * 1024.0),
+                         max_pages_per_slot * 64);
         }
         if (elastic && !paged_batch_active && kv_mapped_tokens == 0) {
             kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
@@ -4617,7 +4604,8 @@ struct GlimmerEngine::Impl {
                                      w.sm_major, w.sm_minor, w.sm_count, w.stream)) {
                     return;
                 }
-                if (!(use_q4k_group_repack && qt == 12) &&
+                if (!std::getenv("GLIMMER_NO_AMP86") &&
+                    !(use_q4k_group_repack && qt == 12) &&
                     w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6) &&
                     amp86::launch_amp86_tc(qt, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, tc16_bm_mode)) {
                     return;
@@ -5284,9 +5272,10 @@ struct GlimmerEngine::Impl {
                         w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T,
                         w.sm_major, w.sm_minor, w.sm_count, w.stream);
                 } else {
-                    dn_ok = amp86::launch_amp86_tc(
+                    dn_ok = (!std::getenv("GLIMMER_NO_AMP86") &&
+                             amp86::launch_amp86_tc(
                                 lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
-                                ff_dim, lw.wffn_down.n_out, T, w.stream, tc16_bm_mode) ||
+                                ff_dim, lw.wffn_down.n_out, T, w.stream, tc16_bm_mode)) ||
                             glimmer_tc16_dispatch(
                                 lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
                                 ff_dim, lw.wffn_down.n_out, T, tc16_bm_mode, w.stream) ||
@@ -5366,7 +5355,8 @@ struct GlimmerEngine::Impl {
                         w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T,
                         w.sm_major, w.sm_minor, w.sm_count, w.stream);
                 }
-                if (!dn_ok && w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6)) {
+                if (!dn_ok && !std::getenv("GLIMMER_NO_AMP86") &&
+                    w.sm_major == 8 && (w.sm_minor == 0 || w.sm_minor == 6)) {
                     dn_ok = amp86::launch_amp86_tc(
                         lw.wffn_down.qtype, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
                         ff_dim, lw.wffn_down.n_out, T, w.stream, tc16_bm_mode);
@@ -7988,7 +7978,8 @@ struct GlimmerEngine::Impl {
                         dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
                         I, H, M, w.stream);
                 } else {
-                    d_ok = amp86::launch_amp86_tc(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream, tc16_bm_mode) ||
+                    d_ok = (!std::getenv("GLIMMER_NO_AMP86") &&
+                            amp86::launch_amp86_tc(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream, tc16_bm_mode)) ||
                            glimmer_tc16_dispatch(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, tc16_bm_mode, w.stream) ||
                            glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream);
                 }
@@ -8209,42 +8200,57 @@ struct GlimmerEngine::Impl {
 
     // ---- Paged Multi-Request Continuous Batching (C1..C64) Helpers ----
 
+    void sync_all_devices() {
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    }
+
     void exec_cow_copies(const std::vector<KvCowCopy>& copies) {
         if (copies.empty()) return;
-        auto& w = ws[0];
-        const size_t page_bytes = 64u * kv_row_bytes_for_mode(global_kv_mode, model.cfg.n_kv, model.cfg.head_dim);
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        for (const auto& c : copies) {
-            const size_t src_off = static_cast<size_t>(c.src) * page_bytes;
-            const size_t dst_off = static_cast<size_t>(c.dst) * page_bytes;
-            for (int g = 0; g < n_global_layers; ++g) {
-                auto* pk = static_cast<uint8_t*>(w.paged_global_k[static_cast<size_t>(g)]);
-                auto* pv = static_cast<uint8_t*>(w.paged_global_v[static_cast<size_t>(g)]);
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(pk + dst_off, pk + src_off, page_bytes,
-                                                   cudaMemcpyDefault, w.stream));
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(pv + dst_off, pv + src_off, page_bytes,
-                                                   cudaMemcpyDefault, w.stream));
+        const size_t page_bytes = 64u * kv_row_bytes_for_mode(global_kv_mode, local_n_kv(), model.cfg.head_dim);
+        for (int d = 0; d < model.num_gpus; ++d) {
+            auto& w = ws[d];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            for (const auto& c : copies) {
+                const size_t src_off = static_cast<size_t>(c.src) * page_bytes;
+                const size_t dst_off = static_cast<size_t>(c.dst) * page_bytes;
+                for (int g = 0; g < n_global_layers; ++g) {
+                    auto* pk = static_cast<uint8_t*>(w.paged_global_k[static_cast<size_t>(g)]);
+                    auto* pv = static_cast<uint8_t*>(w.paged_global_v[static_cast<size_t>(g)]);
+                    if (!pk || !pv) continue;
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(pk + dst_off, pk + src_off, page_bytes,
+                                                       cudaMemcpyDeviceToDevice, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(pv + dst_off, pv + src_off, page_bytes,
+                                                       cudaMemcpyDeviceToDevice, w.stream));
+                }
             }
         }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
     }
 
     void upload_slot_page_table_range(int slot, int64_t lo, int64_t hi) {
         if (lo > hi || hi < 0) return;
-        auto& w = ws[0];
         const int32_t* src = kv_pool.slot_pt(slot) + lo;
-        int32_t* dst = w.d_page_tables + static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot) + lo;
         const size_t n_elems = static_cast<size_t>(hi - lo + 1);
+        for (int d = 0; d < model.num_gpus; ++d) {
+            auto& w = ws[d];
+            if (!w.d_page_tables) continue;
+            int32_t* dst = w.d_page_tables + static_cast<size_t>(slot) * static_cast<size_t>(max_pages_per_slot) + lo;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dst, src, n_elems * sizeof(int32_t),
+                                               cudaMemcpyHostToDevice, w.stream));
+        }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dst, src, n_elems * sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, w.stream));
     }
 
     bool prepare_slot_pages(int slot, int64_t pos0, int64_t n_tokens, std::string& err) {
         KvPrepareResult prep = kv_pool.prepare_write(slot, pos0, n_tokens, batch_fence);
         if (!prep.ok) {
             // Reclaim deferred releases after GPU sync, then evict idle Radix cache pages.
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+            sync_all_devices();
             kv_pool.complete_release(batch_fence);
             const int64_t need = kv_pool.estimate_write_pages(slot, pos0, n_tokens);
             if (need > 0) kv_pool.evict_idle_cached(need, 0);
@@ -8268,31 +8274,283 @@ struct GlimmerEngine::Impl {
 
     void copy_slot_swa_prefix(int from_slot, int to_slot, int n_tokens) {
         if (from_slot == to_slot || n_tokens <= 0) return;
-        auto& w = ws[0];
         const auto& cfg = model.cfg;
-        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, local_n_kv(), cfg.head_dim);
         const size_t slot_stride_bytes = static_cast<size_t>(batch_swa_cap) * swa_rb;
         const size_t copy_tokens = static_cast<size_t>(std::min(n_tokens, batch_swa_cap));
         const size_t copy_bytes = copy_tokens * swa_rb;
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            if (cfg.sw_pattern[l] == 0) continue;
-            auto* pk = static_cast<uint8_t*>(w.batch_swa_k[static_cast<size_t>(l)]);
-            auto* pv = static_cast<uint8_t*>(w.batch_swa_v[static_cast<size_t>(l)]);
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                pk + static_cast<size_t>(to_slot) * slot_stride_bytes,
-                pk + static_cast<size_t>(from_slot) * slot_stride_bytes,
-                copy_bytes, cudaMemcpyDeviceToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                pv + static_cast<size_t>(to_slot) * slot_stride_bytes,
-                pv + static_cast<size_t>(from_slot) * slot_stride_bytes,
-                copy_bytes, cudaMemcpyDeviceToDevice, w.stream));
+        for (int d = 0; d < model.num_gpus; ++d) {
+            auto& w = ws[d];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (cfg.sw_pattern[l] == 0) continue;
+                auto* pk = static_cast<uint8_t*>(w.batch_swa_k[static_cast<size_t>(l)]);
+                auto* pv = static_cast<uint8_t*>(w.batch_swa_v[static_cast<size_t>(l)]);
+                if (!pk || !pv) continue;
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    pk + static_cast<size_t>(to_slot) * slot_stride_bytes,
+                    pk + static_cast<size_t>(from_slot) * slot_stride_bytes,
+                    copy_bytes, cudaMemcpyDeviceToDevice, w.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    pv + static_cast<size_t>(to_slot) * slot_stride_bytes,
+                    pv + static_cast<size_t>(from_slot) * slot_stride_bytes,
+                    copy_bytes, cudaMemcpyDeviceToDevice, w.stream));
+            }
         }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
     }
 
-    // Core single-GPU paged forward body used for BOTH paged prefill (T tokens of 1 slot) and batched decode (B slots).
+    void tp_allreduce_paged_rows(int T) {
+        if (!tp_active || T <= 0) return;
+        const int H = model.cfg.n_embd;
+        const size_t n = static_cast<size_t>(T) * static_cast<size_t>(H);
+        const size_t bytes = n * sizeof(float);
+        float* p0 = h_tp_ar[0].get();
+        const float* p1 = h_tp_ar[1].get();
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(p0, ws[0].branch, bytes, cudaMemcpyDeviceToHost, ws[0].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_tp_ar[1].get(), ws[1].branch, bytes, cudaMemcpyDeviceToHost, ws[1].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[1].stream));
+        for (size_t i = 0; i < n; ++i) p0[i] += p1[i];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].branch, p0, bytes, cudaMemcpyHostToDevice, ws[0].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[1].branch, p0, bytes, cudaMemcpyHostToDevice, ws[1].stream));
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    }
+
+    // 2-GPU Tensor-Parallel paged forward body (both ranks hold half of every layer; paged KV is per-rank).
+    void forward_paged_body_tp2(int B, const int32_t* d_sids0, const int32_t* d_spos0,
+                                LogitMode logit_mode, bool capture_taps, bool is_batched_decode) {
+        const auto& cfg = model.cfg;
+        const int H = cfg.n_embd;
+        const int n_head_l = local_n_head();
+        const int n_kv_l = local_n_kv();
+        const int ff_l = local_n_ff();
+        const int kv_dim_l = n_kv_l * cfg.head_dim;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+        const bool compute_logits = (logit_mode != LogitMode::None);
+        const bool use_prefill = (d_sids0 == ws[0].d_prefill_slot_ids);
+        auto sids_dev = [&](int d) -> const int32_t* {
+            return use_prefill ? ws[d].d_prefill_slot_ids : ws[d].d_slot_ids;
+        };
+        auto spos_dev = [&](int d) -> const int32_t* {
+            return use_prefill ? ws[d].d_prefill_slot_pos : ws[d].d_slot_pos;
+        };
+
+        // Initial layer-0 attention RMSNorm on both ranks.
+        for (int r = 0; r < 2; ++r) {
+            const auto& lw0 = (r == 0) ? model.layers[0] : model.tp_peer_layers[0];
+            auto& w = ws[r];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(r));
+            if (will_use_q8_1_proj(w, lw0.wq, B, is_batched_decode)) {
+                kernels::launch_rmsnorm_q8_1(
+                    w.res, lw0.attn_norm.d_ptr, w.x_norm,
+                    reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), B, H, cfg.rms_eps, w.stream);
+                w.q8_1_valid = true;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            } else {
+                kernels::launch_rmsnorm(
+                    w.res, lw0.attn_norm.d_ptr, w.x_norm, B, H, cfg.rms_eps, w.stream);
+                w.q8_1_valid = false;
+                w.x_f16_fmt = ActBufFormat::Invalid;
+            }
+        }
+
+        int tap_idx = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const bool is_local = (cfg.sw_pattern[l] != 0);
+            const int g_idx = global_layer_idx[static_cast<size_t>(l)];
+            const kernels::KvCacheFmt lfmt = is_local ? swa_kv_fmt : global_kv_fmt;
+            const int sw_win = is_local ? target_sw_win : 0;
+            const int swa_cap = is_local ? batch_swa_cap : 0;
+            const bool last_layer = (l == cfg.n_layers - 1);
+            const bool is_tap_layer = capture_taps && model.df_cfg.enabled &&
+                                      tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
+                                      (l + 1) == model.df_cfg.target_layers[static_cast<size_t>(tap_idx)];
+
+            if (last_layer && !compute_logits && !is_tap_layer) {
+                for (int r = 0; r < 2; ++r) {
+                    const auto& lw = (r == 0) ? model.layers[l] : model.tp_peer_layers[l];
+                    auto& w = ws[r];
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(r));
+                    const bool reuse_in_q8 = w.q8_1_valid;
+                    const bool kv_stacked = (lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim_l && lw.wkv.n_out <= 1024);
+                    const float* kv_buf = w.k;
+                    if (kv_stacked) {
+                        project(w, lw.wkv, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
+                    } else {
+                        project(w, lw.wk, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
+                        project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
+                        k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim_l + 255) / 256), static_cast<unsigned>(B)),
+                                               256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim_l);
+                        kv_buf = w.attn_out;
+                    }
+                    void* ck = is_local ? w.batch_swa_k[static_cast<size_t>(l)] : w.paged_global_k[static_cast<size_t>(g_idx)];
+                    void* cv = is_local ? w.batch_swa_v[static_cast<size_t>(l)] : w.paged_global_v[static_cast<size_t>(g_idx)];
+                    kernels::launch_qk_norm_rope_kv_stacked_paged(
+                        lfmt, nullptr, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                        ck, cv, sids_dev(r), spos_dev(r), w.d_page_tables, max_pages_per_slot, 64,
+                        B, n_head_l, n_kv_l, cfg.head_dim,
+                        cfg.rms_eps, cfg.rope_base, is_local, swa_cap, w.stream);
+                }
+                break;
+            }
+
+            // Phase 1: parallel attention partial (heads sharded across ranks) + local Wo partial.
+            for (int r = 0; r < 2; ++r) {
+                const auto& lw = (r == 0) ? model.layers[l] : model.tp_peer_layers[l];
+                auto& w = ws[r];
+                GLIMMER_CUDA_CHECK(cudaSetDevice(r));
+                const bool reuse_in_q8 = w.q8_1_valid;
+                const bool kv_stacked = (lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim_l && lw.wkv.n_out <= 1024);
+                const float* kv_buf = w.k;
+                project(w, lw.wq, w.x_norm, w.q, B, reuse_in_q8, is_batched_decode);
+                project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
+                if (kv_stacked) {
+                    project(w, lw.wkv, w.x_norm, w.k, B, true, is_batched_decode);
+                } else {
+                    project(w, lw.wk, w.x_norm, w.k, B, true, is_batched_decode);
+                    project(w, lw.wv, w.x_norm, w.v, B, true, is_batched_decode);
+                    k_interleave_kv_rows<<<dim3(static_cast<unsigned>((kv_dim_l + 255) / 256), static_cast<unsigned>(B)),
+                                           256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim_l);
+                    kv_buf = w.attn_out;
+                }
+                void* ck = is_local ? w.batch_swa_k[static_cast<size_t>(l)] : w.paged_global_k[static_cast<size_t>(g_idx)];
+                void* cv = is_local ? w.batch_swa_v[static_cast<size_t>(l)] : w.paged_global_v[static_cast<size_t>(g_idx)];
+                kernels::launch_qk_norm_rope_kv_stacked_paged(
+                    lfmt, w.q, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
+                    ck, cv, sids_dev(r), spos_dev(r), w.d_page_tables, max_pages_per_slot, 64,
+                    B, n_head_l, n_kv_l, cfg.head_dim,
+                    cfg.rms_eps, cfg.rope_base, is_local, swa_cap, w.stream);
+
+                bool paged_tc_ok = false;
+                {
+                    const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(n_head_l) *
+                                               static_cast<size_t>(DeviceWorkspace::kMaxKvSplits);
+                    paged_tc_ok =
+                        (n_head_l == 16 * n_kv_l && B >= 2 &&
+                         w.kv_part_o != nullptr && fatc::available(w.sm_major, w.sm_minor) &&
+                         fatc::supports_kv_fmt(static_cast<int>(lfmt))) &&
+                        fatc::launch_gqa16_paged_splitk_tc(
+                            static_cast<int>(lfmt), w.q, ck, cv, w.attn_gate, w.attn_out,
+                            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.kv_part_o_floats, part_ml_cap,
+                            sids_dev(r), spos_dev(r), w.d_page_tables, max_pages_per_slot, 64,
+                            B, n_head_l, n_kv_l, cfg.head_dim, sw_win, swa_cap, attn_scale,
+                            w.sm_major, w.sm_count, w.stream);
+                }
+                if (!paged_tc_ok) {
+                    kernels::launch_gqa_paged_batched_decode(
+                        lfmt, w.q, ck, cv, w.attn_gate, w.attn_out,
+                        sids_dev(r), spos_dev(r), w.d_page_tables, max_pages_per_slot, 64,
+                        B, n_head_l, n_kv_l, cfg.head_dim,
+                        sw_win, swa_cap, attn_scale, use_fast_exp2, w.stream);
+                }
+                project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
+            }
+            tp_allreduce_paged_rows(B);
+
+            // Phase 2: residual post-attn norm + local FFN slice partial.
+            for (int r = 0; r < 2; ++r) {
+                const auto& lw = (r == 0) ? model.layers[l] : model.tp_peer_layers[l];
+                auto& w = ws[r];
+                GLIMMER_CUDA_CHECK(cudaSetDevice(r));
+                const bool ffn_in_q8 = will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
+                if (ffn_in_q8) {
+                    kernels::launch_residual_rmsnorm_q8_1(
+                        w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
+                        reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                        B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    kernels::launch_residual_rmsnorm(
+                        w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
+                        B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                }
+                run_gpu_ffn_slice(w, l, lw, B, ff_l, is_batched_decode);
+            }
+            tp_allreduce_paged_rows(B);
+
+            // Phase 3: post-FFN residual norm + next attention norm (rank 0 owns output/logits).
+            for (int r = 0; r < 2; ++r) {
+                if (last_layer && r == 1) continue;
+                const auto& lw = (r == 0) ? model.layers[l] : model.tp_peer_layers[l];
+                auto& w = ws[r];
+                GLIMMER_CUDA_CHECK(cudaSetDevice(r));
+                const float* next_w = last_layer
+                    ? model.output_norm.d_ptr
+                    : ((r == 0) ? model.layers[l + 1].attn_norm.d_ptr : model.tp_peer_layers[l + 1].attn_norm.d_ptr);
+                const bool emit_next_q8 = last_layer
+                    ? next_lm_wants_q8_1(w, B, logit_mode, is_batched_decode)
+                    : will_use_q8_1_proj(w, (r == 0) ? model.layers[l + 1].wq : model.tp_peer_layers[l + 1].wq,
+                                         B, is_batched_decode);
+                if (emit_next_q8) {
+                    kernels::launch_residual_rmsnorm_q8_1(
+                        w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                        reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1),
+                        B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                    w.q8_1_valid = true;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                } else {
+                    kernels::launch_residual_rmsnorm(
+                        w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
+                        B, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                    w.q8_1_valid = false;
+                    w.x_f16_fmt = ActBufFormat::Invalid;
+                }
+            }
+
+            if (is_tap_layer) {
+                auto& tw = ws[model.draft_device];
+                auto& r0 = ws[0];
+                if (model.draft_device == 0) {
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                        tw.taps + static_cast<size_t>(tap_idx) * static_cast<size_t>(H),
+                        5ULL * static_cast<size_t>(H) * sizeof(float),
+                        r0.res, static_cast<size_t>(H) * sizeof(float),
+                        static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(B),
+                        cudaMemcpyDeviceToDevice, r0.stream));
+                } else {
+                    const size_t t_bytes = static_cast<size_t>(B) * static_cast<size_t>(H) * sizeof(float);
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_stage_res.get(), r0.res, t_bytes,
+                                                       cudaMemcpyDeviceToHost, r0.stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(ev_tap[0].get(), r0.stream));
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+                    GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(tw.stream, ev_tap[0].get(), 0));
+                    GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                        tw.taps + static_cast<size_t>(tap_idx) * static_cast<size_t>(H),
+                        5ULL * static_cast<size_t>(H) * sizeof(float),
+                        h_stage_res.get(), static_cast<size_t>(H) * sizeof(float),
+                        static_cast<size_t>(H) * sizeof(float), static_cast<size_t>(B),
+                        cudaMemcpyHostToDevice, tw.stream));
+                }
+                ++tap_idx;
+            }
+        }
+
+        if (compute_logits) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            emit_target_logits(ws[0], B, logit_mode, is_batched_decode);
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    }
+
+    // Core paged forward body used for BOTH paged prefill (T tokens of 1 slot) and batched decode (B slots).
     void forward_paged_body(int B, const int32_t* d_sids, const int32_t* d_spos,
                             LogitMode logit_mode, bool capture_taps, bool is_batched_decode) {
+        if (tp_active) {
+            forward_paged_body_tp2(B, d_sids, d_spos, logit_mode, capture_taps, is_batched_decode);
+            return;
+        }
         auto& w = ws[0];
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
@@ -8594,7 +8852,6 @@ struct GlimmerEngine::Impl {
     bool forward_paged_tokens_slot(int slot, const int32_t* token_ids, int T, int pos0,
                                    LogitMode logit_mode, bool capture_taps, std::string& err) {
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
-        auto& w = ws[0];
         const int H = model.cfg.n_embd;
         wait_h_emb();
         model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
@@ -8602,21 +8859,26 @@ struct GlimmerEngine::Impl {
             h_prefill_slot_ids[static_cast<size_t>(i)] = slot;
             h_prefill_slot_pos[static_cast<size_t>(i)] = pos0 + i;
         }
+        const int n_dev = tp_active ? 2 : 1;
+        for (int d = 0; d < n_dev; ++d) {
+            auto& wd = ws[d];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                wd.d_prefill_slot_ids, h_prefill_slot_ids.data(),
+                static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, wd.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                wd.d_prefill_slot_pos, h_prefill_slot_pos.data(),
+                static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, wd.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                wd.res, h_emb.get(), static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, wd.stream));
+            GLIMMER_CUDA_CHECK(cudaEventRecord(wd.ev_emb_h2d.get(), wd.stream));
+        }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_prefill_slot_ids, h_prefill_slot_ids.data(),
-            static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_prefill_slot_pos, h_prefill_slot_pos.data(),
-            static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.res, h_emb.get(), static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
         h_emb_busy = true;
-        h_emb_busy_dev = 0;
+        h_emb_busy_dev = tp_active ? -1 : 0;
 
-        forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
+        forward_paged_body(T, ws[0].d_prefill_slot_ids, ws[0].d_prefill_slot_pos,
                            logit_mode, capture_taps, /*is_batched_decode=*/false);
         return true;
     }
@@ -8624,23 +8886,27 @@ struct GlimmerEngine::Impl {
     bool forward_paged_embeddings_slot(int slot, const float* emb_f32, int T, int pos0,
                                        LogitMode logit_mode, bool capture_taps, std::string& err) {
         if (!prepare_slot_pages(slot, pos0, T, err)) return false;
-        auto& w = ws[0];
         const int H = model.cfg.n_embd;
         for (int i = 0; i < T; ++i) {
             h_prefill_slot_ids[static_cast<size_t>(i)] = slot;
             h_prefill_slot_pos[static_cast<size_t>(i)] = pos0 + i;
         }
+        const int n_dev = tp_active ? 2 : 1;
+        for (int d = 0; d < n_dev; ++d) {
+            auto& wd = ws[d];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                wd.d_prefill_slot_ids, h_prefill_slot_ids.data(),
+                static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, wd.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                wd.d_prefill_slot_pos, h_prefill_slot_pos.data(),
+                static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, wd.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                wd.res, emb_f32, static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
+                cudaMemcpyHostToDevice, wd.stream));
+        }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_prefill_slot_ids, h_prefill_slot_ids.data(),
-            static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_prefill_slot_pos, h_prefill_slot_pos.data(),
-            static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.res, emb_f32, static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
-            cudaMemcpyHostToDevice, w.stream));
-        forward_paged_body(T, w.d_prefill_slot_ids, w.d_prefill_slot_pos,
+        forward_paged_body(T, ws[0].d_prefill_slot_ids, ws[0].d_prefill_slot_pos,
                            logit_mode, capture_taps, /*is_batched_decode=*/false);
         return true;
     }
@@ -8648,8 +8914,7 @@ struct GlimmerEngine::Impl {
     void release_solo_paged_slot0() {
         if (!paged_batch_active) return;
         kv_pool.release_from(0, 0, batch_fence);
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        sync_all_devices();
         kv_pool.complete_release(batch_fence);
         if (!batch_slots_state.empty()) {
             batch_slots_state[0].all_tokens.clear();
@@ -8682,12 +8947,12 @@ struct GlimmerEngine::Impl {
         auto& st = batch_slots_state[static_cast<size_t>(slot)];
         st.active = false;
         st.pen_hist.clear();
+        st.suffix.reset();
         if (paged_batch_active) {
             if (slot == 0) invalidate_cache();
             // Defer physical page release until post-sync fence so in-flight GPU ops never race.
             kv_pool.release_from(slot, 0, batch_fence);
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+            sync_all_devices();
             kv_pool.complete_release(batch_fence);
             st.all_tokens.clear();
             st.swa_oldest = 0;
@@ -8794,8 +9059,7 @@ struct GlimmerEngine::Impl {
 
         // Paged multi-request C2..C64 admission with CoW prefix sharing + intact-SWA verification!
         if (kv_pool.pending_release_pages > 0) {
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+            sync_all_devices();
             kv_pool.complete_release(batch_fence);
         }
 
@@ -8837,8 +9101,7 @@ struct GlimmerEngine::Impl {
         }
         if (reused == 0) {
             kv_pool.release_from(slot, 0, batch_fence);
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+            sync_all_devices();
             kv_pool.complete_release(batch_fence);
         }
 
@@ -8855,8 +9118,7 @@ struct GlimmerEngine::Impl {
             const int chunk = std::min(step_cap, prefix_end - off);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                sync_all_devices();
                 kv_pool.complete_release(batch_fence);
                 st.all_tokens.clear();
                 st.pos = 0;
@@ -8873,8 +9135,7 @@ struct GlimmerEngine::Impl {
             const LogitMode lm = greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw;
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + (n_prompt - 1), 1, n_prompt - 1, lm, false, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+                sync_all_devices();
                 kv_pool.complete_release(batch_fence);
                 st.all_tokens.clear();
                 st.pos = 0;
@@ -8919,11 +9180,15 @@ struct GlimmerEngine::Impl {
             st.last_token = tok;
             st.decode_start_s = now_sec();
             st.all_tokens.push_back(tok);
+            if (use_suffix) {
+                st.suffix = std::make_unique<SuffixDrafter>();
+                st.suffix->reset(prompt_ids, tok);
+            }
         } else {
             st.active = false;
+            st.suffix.reset();
             kv_pool.release_from(slot, 0, batch_fence);
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+            sync_all_devices();
             kv_pool.complete_release(batch_fence);
             st.all_tokens.clear();
         }
@@ -8980,51 +9245,115 @@ struct GlimmerEngine::Impl {
             return true;
         }
 
-        // Single-GPU multi-request batched decode (B in 1..64) with Bucketed CUDA Graphs {1, 2, 4, 8, 16, 32, 64}!
+        // Paged multi-request batched decode (B in 1..64) with optional per-slot suffix speculation.
         auto& w = ws[0];
-        const int B_actual = static_cast<int>(active.size());
-        const int B_pad = batch_bucket(B_actual);
-        const int bidx = batch_bucket_idx(B_pad);
-
-        // 1. Prepare 1 new token page per active slot + stage token IDs (GPU gather) or embeddings & slot metadata.
-        const bool gpu_emb = can_gpu_embed();
+        const bool gpu_emb = can_gpu_embed() && !tp_active;
         if (gpu_emb) wait_h_tok();
         else wait_h_emb();
+
         bool all_greedy_no_pen = true;
-        std::vector<int> step_slots;
-        step_slots.reserve(static_cast<size_t>(B_actual));
-        for (int i = 0; i < B_actual; ++i) {
-            const int s = active[static_cast<size_t>(i)];
+        bool all_sampled = true;
+        bool any_pen = false;
+        for (int s : active) {
+            const auto& st = batch_slots_state[static_cast<size_t>(s)];
+            if (st.opts.temperature > 0.0f || st.opts.penalties_active()) all_greedy_no_pen = false;
+            if (st.opts.temperature <= 0.0f) all_sampled = false;
+            if (st.opts.penalties_active()) any_pen = true;
+        }
+        const bool spec_mode_ok = !any_pen && (all_greedy_no_pen || (use_ze_spec && all_sampled));
+
+        struct RowPlan {
+            int slot = 0;
+            int row_off = 0;
+            int n_rows = 1;
+            std::vector<int32_t> toks;
+            SuffixPeekResult sp;
+            bool from_suffix = false;
+        };
+        std::vector<RowPlan> plans;
+        plans.reserve(active.size());
+        for (int s : active) {
             auto& st = batch_slots_state[static_cast<size_t>(s)];
+            RowPlan p;
+            p.slot = s;
+            p.toks.push_back(st.last_token);
+            plans.push_back(std::move(p));
+        }
+        // Optional suffix speculation: rows per window stay inside one bucket (<=8 for 3-4 slots).
+        if (use_suffix && spec_mode_ok && max_logit_rows >= 8) {
+            const int row_cap = (parallel_slots <= 2) ? 4 : 8;
+            int budget = row_cap - static_cast<int>(plans.size());
+            for (int pass = 0; pass < 2 && budget > 0; ++pass) {
+                for (auto& p : plans) {
+                    if (budget <= 0) break;
+                    auto& st = batch_slots_state[static_cast<size_t>(p.slot)];
+                    if (!st.suffix) continue;
+                    const int remaining = st.max_tokens - st.generated;
+                    if (remaining <= p.n_rows) continue;
+                    if (st.pos + p.n_rows + 1 > max_ctx) continue;
+                    if (p.sp.draft_tokens.empty()) {
+                        p.sp = st.suffix->peek_result(st.last_token, 4);
+                    }
+                    if (!p.sp.has_draft()) continue;
+                    const bool high_conf = p.sp.from_cursor || p.sp.matched_ctx_len >= 4 ||
+                                           (p.sp.from_gen && p.sp.draft_len >= 7);
+                    if (!high_conf) continue;
+                    const int have_drafts = p.n_rows - 1;
+                    const int want_max = std::min(2, p.sp.draft_len);
+                    if (have_drafts >= want_max) continue;
+                    p.toks.push_back(p.sp.draft_tokens[static_cast<size_t>(have_drafts)]);
+                    p.n_rows += 1;
+                    p.from_suffix = true;
+                    --budget;
+                }
+            }
+        }
+
+        // Prepare pages for every planned row (fall back to 1 row per slot when the pool is tight).
+        std::vector<RowPlan> live;
+        live.reserve(plans.size());
+        for (auto& p : plans) {
+            auto& st = batch_slots_state[static_cast<size_t>(p.slot)];
             std::string perr;
-            if (!prepare_slot_pages(s, st.pos, 1, perr)) {
-                // Out of pages: gracefully terminate this slot so others continue safely.
+            bool ok = prepare_slot_pages(p.slot, st.pos, p.n_rows, perr);
+            if (!ok && p.n_rows > 1) {
+                p.toks.resize(1);
+                p.n_rows = 1;
+                p.from_suffix = false;
+                p.sp = SuffixPeekResult{};
+                ok = prepare_slot_pages(p.slot, st.pos, 1, perr);
+            }
+            if (!ok) {
                 BatchSlotStep step;
-                step.slot = s;
+                step.slot = p.slot;
                 step.token_id = cfg.eos_id;
                 step.finished = true;
                 step.finish_reason = "length";
                 step.generated = st.generated;
                 step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
                 out_steps.push_back(std::move(step));
-                batch_cancel_impl(s);
+                batch_cancel_impl(p.slot);
                 continue;
             }
-            const int lane = static_cast<int>(step_slots.size());
-            step_slots.push_back(s);
-            h_slot_ids.get()[lane] = s;
-            h_slot_pos.get()[lane] = st.pos;
-            if (gpu_emb) {
-                h_tok_ids.get()[lane] = st.last_token;
-            } else {
-                model.dequant_embeddings_to_f32(&st.last_token, 1,
-                                                h_emb.get() + static_cast<size_t>(lane) * static_cast<size_t>(H));
-            }
-            if (st.opts.temperature > 0.0f || st.opts.penalties_active()) {
-                all_greedy_no_pen = false;
+            live.push_back(std::move(p));
+        }
+        int B_run = 0;
+        for (auto& p : live) {
+            p.row_off = B_run;
+            auto& st = batch_slots_state[static_cast<size_t>(p.slot)];
+            for (int j = 0; j < p.n_rows; ++j) {
+                const int idx = B_run++;
+                h_slot_ids.get()[idx] = p.slot;
+                h_slot_pos.get()[idx] = st.pos + j;
+                const int32_t tok = p.toks[static_cast<size_t>(j)];
+                if (gpu_emb) {
+                    h_tok_ids.get()[idx] = tok;
+                } else {
+                    model.dequant_embeddings_to_f32(&tok, 1,
+                                                    h_emb.get() + static_cast<size_t>(idx) * static_cast<size_t>(H));
+                }
             }
         }
-        const int B_run = static_cast<int>(step_slots.size());
         if (B_run == 0) return !out_steps.empty();
 
         const int B_exec = batch_bucket(B_run);
@@ -9039,31 +9368,47 @@ struct GlimmerEngine::Impl {
                             0, static_cast<size_t>(H) * sizeof(float));
             }
         }
-        (void)bidx;
 
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            w.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
-            cudaMemcpyHostToDevice, w.stream));
-        if (gpu_emb) {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
-                cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_tok_h2d.get(), w.stream));
-            h_tok_busy = true;
-        } else {
-            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                w.res, h_emb.get(), static_cast<size_t>(B_exec) * static_cast<size_t>(H) * sizeof(float),
-                cudaMemcpyHostToDevice, w.stream));
-            GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_emb_h2d.get(), w.stream));
-            h_emb_busy = true;
-            h_emb_busy_dev = 0;
+        {
+            const int n_dev = tp_active ? 2 : 1;
+            for (int d = 0; d < n_dev; ++d) {
+                auto& wd = ws[d];
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    wd.d_slot_ids, h_slot_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, wd.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    wd.d_slot_pos, h_slot_pos.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, wd.stream));
+                if (gpu_emb) {
+                    if (d == 0) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                            wd.d_tok_ids, h_tok_ids.get(), static_cast<size_t>(B_exec) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, wd.stream));
+                        GLIMMER_CUDA_CHECK(cudaEventRecord(wd.ev_tok_h2d.get(), wd.stream));
+                    }
+                } else {
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                        wd.res, h_emb.get(), static_cast<size_t>(B_exec) * static_cast<size_t>(H) * sizeof(float),
+                        cudaMemcpyHostToDevice, wd.stream));
+                    GLIMMER_CUDA_CHECK(cudaEventRecord(wd.ev_emb_h2d.get(), wd.stream));
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            if (gpu_emb) {
+                h_tok_busy = true;
+            } else {
+                h_emb_busy = true;
+                h_emb_busy_dev = tp_active ? -1 : 0;
+            }
         }
 
-        // 2. Execute bucketed CUDA graph (or eager if CPU FFN split / profiling active).
+        // 2. Execute body (CUDA graphs only on single-GPU non-speculative windows).
+        bool use_spec_round = false;
+        for (const auto& p : live) {
+            if (p.from_suffix && p.n_rows > 1) use_spec_round = true;
+        }
+        const bool ze_batch = !all_greedy_no_pen && use_ze_spec && all_sampled && !any_pen;
         const LogitMode lm = all_greedy_no_pen ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw;
         auto run_body = [&]() {
             if (gpu_emb) {
@@ -9071,7 +9416,7 @@ struct GlimmerEngine::Impl {
             }
             forward_paged_body(B_exec, w.d_slot_ids, w.d_slot_pos, lm, false, /*is_batched_decode=*/true);
         };
-        if (!prof_ops_active && !has_cpu_ffn && exec_bidx >= 0) {
+        if (!tp_active && !use_spec_round && !prof_ops_active && !has_cpu_ffn && exec_bidx >= 0) {
             cudaGraphExec_t& g_exec = all_greedy_no_pen ? graph_batch_greedy[exec_bidx] : graph_batch_raw[exec_bidx];
             uint8_t& g_state = all_greedy_no_pen ? graph_batch_greedy_state[exec_bidx] : graph_batch_raw_state[exec_bidx];
             if (!run_or_capture_graph(0, w.stream, g_exec, g_state, run_body, nullptr, /*warmup_first=*/(B_exec >= 16))) {
@@ -9081,121 +9426,145 @@ struct GlimmerEngine::Impl {
             run_body();
         }
 
-        // 3. Harvest emitted tokens per active slot.
+        // 3. Harvest row tokens.
+        std::vector<int32_t> row_toks(static_cast<size_t>(B_run), 0);
+        std::vector<int32_t> row_acc(static_cast<size_t>(B_run), 0);
         if (all_greedy_no_pen) {
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
                 h_batch_tokens.get(), w.d_batch_argmax,
                 static_cast<size_t>(B_run) * sizeof(int32_t),
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-        } else if (use_batch_sync_consolidate) {
-            const int td = model.num_gpus - 1;
-            auto& tw = ws[td];
-            GLIMMER_CUDA_CHECK(cudaSetDevice(td));
-            bool any_sampled = false;
-            bool any_greedy = false;
-            bool any_pen = false;
+            if (tp_active) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[1].stream));
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            }
+            for (int i = 0; i < B_run; ++i) row_toks[static_cast<size_t>(i)] = h_batch_tokens.get()[i];
+        } else if (ze_batch) {
+            // Zero-Entropy Speculation: one launch per slot keeps per-slot absolute positions, then exact
+            // exponential-race acceptance vs the suffix candidate.
+            std::vector<int32_t> g_tokens(static_cast<size_t>(B_run));
+            for (const auto& p : live) {
+                for (int j = 0; j < p.n_rows; ++j) {
+                    g_tokens[static_cast<size_t>(p.row_off + j)] = p.toks[static_cast<size_t>(j)];
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.d_batch_draft, g_tokens.data(), static_cast<size_t>(B_run) * sizeof(int32_t),
+                cudaMemcpyHostToDevice, w.stream));
+            const int vocab = cfg.vocab_size;
+            for (const auto& p : live) {
+                const auto& st = batch_slots_state[static_cast<size_t>(p.slot)];
+                const float inv_temp = 1.0f / std::max(1e-5f, st.opts.temperature);
+                const int32_t* d_draft = (p.from_suffix && p.n_rows > 1) ? (w.d_batch_draft + p.row_off) : nullptr;
+                kernels::k_verify_exp_race<<<static_cast<unsigned>(p.n_rows), 256, 0, w.stream>>>(
+                    w.logits + static_cast<size_t>(p.row_off) * static_cast<size_t>(vocab),
+                    d_draft,
+                    w.argmax_ids + p.row_off,
+                    w.d_batch_accept + p.row_off,
+                    vocab, inv_temp, st.opts.top_k, st.opts.top_p, st.opts.min_p,
+                    st.ze_seed, static_cast<uint64_t>(st.pos));
+            }
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_batch_tokens.get(), w.argmax_ids,
+                static_cast<size_t>(B_run) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                h_out_acc.get(), w.d_batch_accept,
+                static_cast<size_t>(B_run) * sizeof(int32_t),
+                cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            if (tp_active) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(1));
+                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[1].stream));
+                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            }
             for (int i = 0; i < B_run; ++i) {
-                const int s = step_slots[static_cast<size_t>(i)];
-                const auto& st = batch_slots_state[static_cast<size_t>(s)];
-                if (st.opts.temperature > 0.0f) any_sampled = true;
-                else any_greedy = true;
-                if (st.opts.penalties_active()) any_pen = true;
-            }
-            if (any_pen) {
-                apply_penalties_batch_step_gpu(step_slots, B_run);
-            }
-            if (any_greedy) {
-                if ((cfg.vocab_size & 3) == 0 && tw.topk_part != nullptr) {
-                    const int splits = (B_run <= 4) ? 32 : 20;
-                    kernels::k_argmax_s1<<<dim3(static_cast<unsigned>(splits), static_cast<unsigned>(B_run)), 256, 0, tw.stream>>>(
-                        tw.logits, tw.topk_part, cfg.vocab_size, splits);
-                    kernels::k_argmax_s2<<<static_cast<unsigned>(B_run), 32, 0, tw.stream>>>(
-                        tw.topk_part, tw.argmax_ids, splits, cfg.vocab_size);
-                } else {
-                    kernels::k_argmax<<<static_cast<unsigned>(B_run), 256, 0, tw.stream>>>(
-                        tw.logits, tw.argmax_ids, cfg.vocab_size);
-                }
-                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                    h_batch_tokens.get(), tw.argmax_ids,
-                    static_cast<size_t>(B_run) * sizeof(int32_t),
-                    cudaMemcpyDeviceToHost, tw.stream));
-            }
-            if (any_sampled) {
-                const size_t need_floats = static_cast<size_t>(B_run) * static_cast<size_t>(cfg.vocab_size);
-                if (h_batch_logits_cap < need_floats) {
-                    const size_t alloc_floats = static_cast<size_t>(std::max(B_run, parallel_slots)) *
-                                                static_cast<size_t>(cfg.vocab_size);
-                    h_batch_logits.alloc(alloc_floats);
-                    h_batch_logits_cap = alloc_floats;
-                }
-                for (int i = 0; i < B_run; ++i) {
-                    const int s = step_slots[static_cast<size_t>(i)];
-                    const auto& st = batch_slots_state[static_cast<size_t>(s)];
-                    if (st.opts.temperature > 0.0f) {
-                        const size_t off = static_cast<size_t>(i) * static_cast<size_t>(cfg.vocab_size);
-                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-                            h_batch_logits.get() + off,
-                            tw.logits + off,
-                            static_cast<size_t>(cfg.vocab_size) * sizeof(float),
-                            cudaMemcpyDeviceToHost, tw.stream));
-                    }
-                }
-            }
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
-            for (int i = 0; i < B_run; ++i) {
-                const int s = step_slots[static_cast<size_t>(i)];
-                auto& st = batch_slots_state[static_cast<size_t>(s)];
-                if (st.opts.temperature > 0.0f) {
-                    const size_t off = static_cast<size_t>(i) * static_cast<size_t>(cfg.vocab_size);
-                    h_batch_tokens.get()[i] = sample_from_logits(
-                        h_batch_logits.get() + off, cfg.vocab_size, st.opts, st.rng);
-                }
+                row_toks[static_cast<size_t>(i)] = h_batch_tokens.get()[i];
+                row_acc[static_cast<size_t>(i)] = h_out_acc.get()[i];
             }
         } else {
-            for (int i = 0; i < B_run; ++i) {
-                const int s = step_slots[static_cast<size_t>(i)];
-                auto& st = batch_slots_state[static_cast<size_t>(s)];
-                if (st.opts.penalties_active()) {
-                    apply_penalties_gpu(i, 1, st.pen_hist, nullptr, st.opts);
+            for (const auto& p : live) {
+                auto& st = batch_slots_state[static_cast<size_t>(p.slot)];
+                if (st.opts.temperature <= 0.0f && st.opts.penalties_active()) {
+                    apply_penalties_gpu(p.row_off, 1, st.pen_hist, nullptr, st.opts);
+                } else if (st.opts.penalties_active()) {
+                    apply_penalties_gpu(p.row_off, 1, st.pen_hist, nullptr, st.opts);
                 }
-                h_batch_tokens.get()[i] = next_token(i, st.opts, st.rng);
+                row_toks[static_cast<size_t>(p.row_off)] = next_token(p.row_off, st.opts, st.rng);
             }
         }
 
-        // 4. Advance slot state, emit BatchSlotStep, and defer-release finished slots.
+        // 4. Advance slot state, emit one BatchSlotStep per committed token, and defer-release finished slots.
         const uint64_t prev_fence = batch_fence++;
         kv_pool.complete_release(prev_fence);
 
-        for (int i = 0; i < B_run; ++i) {
-            const int s = step_slots[static_cast<size_t>(i)];
+        for (auto& p : live) {
+            const int s = p.slot;
             auto& st = batch_slots_state[static_cast<size_t>(s)];
-            const int32_t tok = h_batch_tokens.get()[i];
-            st.pos += 1;
+            int accepted = 0;
+            if (p.from_suffix && p.n_rows > 1) {
+                for (int j = 0; j < p.n_rows - 1; ++j) {
+                    const bool ok = all_greedy_no_pen
+                        ? (row_toks[static_cast<size_t>(p.row_off + j)] == p.toks[static_cast<size_t>(j + 1)])
+                        : (row_acc[static_cast<size_t>(p.row_off + j)] != 0);
+                    if (!ok) break;
+                    ++accepted;
+                }
+            }
+            const int32_t final_tok = row_toks[static_cast<size_t>(p.row_off + accepted)];
+            std::vector<int32_t> committed;
+            committed.reserve(static_cast<size_t>(accepted + 1));
+            for (int j = 0; j < accepted; ++j) committed.push_back(p.toks[static_cast<size_t>(j + 1)]);
+            committed.push_back(final_tok);
+            const int commit_n = accepted + 1;
+
+            st.pos += commit_n;
             const int64_t evicted = static_cast<int64_t>(st.pos) - batch_swa_cap;
             if (evicted > st.swa_oldest) st.swa_oldest = evicted;
-            st.generated += 1;
-            st.last_token = tok;
-            st.all_tokens.push_back(tok);
-            if (st.opts.penalties_active()) st.pen_hist.push_back(tok);
+            st.last_token = final_tok;
+            if (p.from_suffix && st.suffix) {
+                const int next_cur = (accepted >= 1 && p.sp.tentative_cursor >= 0)
+                                         ? (p.sp.tentative_cursor + commit_n) : -1;
+                st.suffix->commit(commit_n, committed.data(), next_cur);
+                st.suffix->note_suffix_outcome(accepted);
+            } else if (st.suffix) {
+                st.suffix->commit(commit_n, committed.data(), -1);
+                st.suffix->tick_dflash_round();
+            }
+            if (st.opts.penalties_active()) {
+                for (int32_t t : committed) st.pen_hist.push_back(t);
+            }
 
-            const bool hit_eos = (tok == cfg.eos_id || tok == cfg.eot_id);
-            const bool hit_len = (st.generated >= st.max_tokens) || (st.pos >= max_ctx);
-
-            BatchSlotStep step;
-            step.slot = s;
-            step.token_id = tok;
-            step.generated = st.generated;
-            step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
-            if (hit_eos || hit_len) {
-                step.finished = true;
-                step.finish_reason = hit_eos ? "stop" : "length";
+            bool finished = false;
+            for (int j = 0; j < commit_n; ++j) {
+                const int32_t tok = committed[static_cast<size_t>(j)];
+                st.generated += 1;
+                st.all_tokens.push_back(tok);
+                const bool hit_eos = (tok == cfg.eos_id || tok == cfg.eot_id);
+                const bool hit_len = (st.generated >= st.max_tokens) || (st.pos >= max_ctx);
+                BatchSlotStep step;
+                step.slot = s;
+                step.token_id = tok;
+                step.generated = st.generated;
+                step.decode_ms = (now_sec() - st.decode_start_s) * 1000.0;
+                if (hit_eos || hit_len) {
+                    step.finished = true;
+                    step.finish_reason = hit_eos ? "stop" : "length";
+                    finished = true;
+                }
+                out_steps.push_back(std::move(step));
+                if (finished) break;
+            }
+            if (finished) {
                 st.active = false;
+                st.suffix.reset();
                 kv_pool.release_from(s, 0, batch_fence);
                 st.all_tokens.clear();
                 st.pen_hist.clear();
             }
-            out_steps.push_back(std::move(step));
         }
         return true;
     }
@@ -9793,8 +10162,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             const int64_t keep_pages = (static_cast<int64_t>(resume_pos) + 63) / 64;
             if (impl_->kv_pool.active_pages[0] > keep_pages) {
                 impl_->kv_pool.release_from(0, keep_pages, impl_->batch_fence);
-                GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-                GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[0].stream));
+                impl_->sync_all_devices();
                 impl_->kv_pool.complete_release(impl_->batch_fence);
             }
         }
