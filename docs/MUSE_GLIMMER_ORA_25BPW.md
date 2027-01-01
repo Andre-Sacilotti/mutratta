@@ -117,22 +117,79 @@ comparison or 512k cold prefill was run.
 | short chat arxiv snippet | 2,131 | M8 ZE | 72.8-77.0 | **303.2** |
 | repeated sentence, short | 1,782 | M8 ZE | 35.2-38.2 | 145.2 |
 | prose/arxiv+cgu, long | 67,564 | M8 ZE sparse | 22.3-28.3 | 97.3 |
-| prose/arxiv+cgu, long | 67,564 | **M4 reject** QT1.5 sparse (sparse prefill 165 s) | 26.6-37.8 | **127.9** |
+| prose/arxiv+cgu, long | 67,564 | M4 reject QT1.5 DOT1.0 sparse | 26.6-37.8 | 127.9 |
+| prose/arxiv+cgu, long | 67,564 | **M4 reject QT1.2 DOT0** sparse (sparse prefill ~173 s) | 27.6-36.5 | **130.6** |
 | repeated sentence, 54,705 tok | 54,705 | M8 ZE dense (<65k threshold) | 24.6-27.5 | 104.1 |
 | repeated abstract, long | 63,852 | M8 ZE dense (<65k threshold) | 20.1-21.5 | 83.0 |
 | repeated abstract, long, temp 0 | 63,852 | M8 ZE dense (<65k threshold) | 19.9-24.3 | 90.7 |
 
+### HiDraft archive/staging experiment (opt-in, negative result)
+
+Implemented HiDraft-style draft history on top of the batched paged path (`GLIMMER_HIDRAFT=1`, off by default):
+
+- prefill captures target taps for all chunks and projects sampled positions (every 16 tokens) through the draft
+  FC/layers into a host archive of 256-token pages (`DraftArchive`, 20,480 B/sample FP16 across 5 layers, COW share
+  on prefix reuse);
+- after each target verify step the target sparse selected pages pick up to 256 older archived rows (`stage_rows`,
+  refresh every 32 positions via `GLIMMER_HIDRAFT_REFRESH`), upload them to GPU stage buffers;
+- `k_dflash_gqa4_splitk_tc` processes one extra 32-row stage tile per split-K slice (split across 8 splits), so the
+  draft attends to its 2,048-token local ring plus staged evidence. Knobs: `GLIMMER_HIDRAFT_ROWS`,
+  `GLIMMER_HIDRAFT_REFRESH`, `GLIMMER_HIDRAFT_MODE` (0 all selected pages, 1 historical only, 2 no sink, 3 recent only),
+  plus `GLIMMER_BENCH_SEEDS=1` for 4 independent bench trajectories.
+
+Validation:
+- 32k natural M4 temp0 greedy with HiDraft: prefill 61.9 s, decode target 44.2 ms, **64/64 greedy ids identical**
+  dense baseline, 252.2 tok/s aggregate -> archive/stage path is functionally exact under target verification.
+- 32k long-chat prompt (`orq_long32k`, temp 1, M4 reject, 4 independent seeds per row, clock uncapped):
+
+| config | tokens/step | accept | agg tok/s |
+|---|---:|---:|---:|
+| baseline QT1.5 DOT1.0 | 6.68 | 27.5% | 113.1 |
+| DOT0 QT1.5 | 6.60 | 28.3% | 118.4 |
+| HiDraft r256 refresh32 mode0 DOT0 | 6.51 | 24.8% | 107.9 |
+| HiDraft r256 refresh32 mode1 (hist) DOT0 | 6.35 | 25.1% | 104.4 |
+| HiDraft r64 refresh32 mode0 DOT0 | 6.51 | 25.4% | 113.0 |
+
+Conclusion: staging historical rows consistently lowered acceptance on this prompt (as did simply widening the draft
+window to 2,304/2,560/8,192 earlier); the DFlash draft was trained with a 2,048-token SWA and extra keys dilute its
+softmax. Keep the implementation opt-in/experimental; it is not enabled in the model JSON.
+
+### Rejection sampling calibration and step profile
+
+- `GLIMMER_DRAFT_DOT_SCALE=0` removes the selector ranking dot from proposal logits (using raw DFlash LM-head scores
+  for the top-16 proposal q); `GLIMMER_DRAFT_Q_TEMP=1.2` is a compromise between hard and easy prompt temperatures.
+  2k prompt, 3 seeds each: orq_tail2k avg aggregate 176.2 -> **195.9 tok/s** (QT1.5 DOT0; QT1.2 DOT0 187.3);
+  uniq_tail2k 262.2 -> **268.4 tok/s** (QT1.2 DOT0; QT1.5 DOT0 258.2).
+- Full 67,564-token prompt direct, 4 independent seeds: DOT0 QT1.2 **134.6 tok/s** (prefill 132.4 s, tokens/step
+  8.91, accept 47.8%, target 54.4 ms, draft 10.4 ms) vs old DOT1 QT1.5 122.8 tok/s (tokens/step 7.94, accept 46.4%).
+- Clock cap check on direct 64k unique M4 reject: uncapped 205.2 tok/s (target 48.2 ms) vs cap 1500 MHz **201.5 tok/s**
+  (target 49.2 ms, draft 10.9 ms): the 1500 MHz cap costs only ~1.8% here, so the long-chat gap is draft acceptance,
+  not the clock cap.
+- Prompt content dominates acceptance on the same short window: orq_tail2k accept 44.4% vs uniq_tail2k 81.7%;
+  full long-chat direct 47.8%, truncated 32k mid-document 28%. M8 reject on the hard 32k prompt is much worse than M4
+  reject (86.4 vs 134.2 tok/s, accept 12.7%); M4 stays the best width.
+
+### 4 distinct sessions at 128k, clock cap 1500 MHz
+
+- `/tmp/opencode/branch4_128k.ids`: 4 prompts of 131,072 tokens sharing a 131,008-token prefix with four distinct
+  64-token natural tails (prefix sharing; slots 1-3 prefill only the tail), temp 0 greedy, M4 reject QT1.2 DOT0,
+  sparse prefill/decode, GPU clock locked at 1500 MHz during the run (verified via nvidia-smi, reset afterwards).
+- Result: prefill 277.44 s, decode 0.953 s, 252 committed tokens -> **264.45 tok/s aggregate** (66.11 tok/s/slot),
+  target 47.05 ms, draft 10.79 ms, ingest 0.94 ms, accept 100%, `identical_to_slot0=NO` (4 distinct outputs).
+- This shows >240 tok/s aggregate at 128k with 4 distinct sessions under the 1500 MHz cap when draft acceptance is
+  high (greedy natural continuation). Open-ended temp-1 chat at 67.5k with the same code/config remains
+  acceptance-limited at **130.6 tok/s** on the orchestrator.
+
 **Status / blocker:** sparse prefill+decode reaches ~240+ tok/s aggregate directly at 512k configured context
 (511,680 prompt, temp 0, 4 slots: 242.7 tok/s, target 52.7 ms), and sparse quality matches dense greedy at
 32k/64k/128k (64/64 ids) and retrieval at 32k (`739184`, 16/16). M4 rejection sampling improved long-context temp1
-(64k unique direct: **205.2 tok/s** vs M8 ZE 149.4; M8 reject 179.8), and sparse prefill cut 128k prefill from
-326.5 s to 270.4 s. Under the orchestrator cap 1500 MHz at long chat (67,564 tokens) M4 reject + sparse prefill gives
-**127.9 tok/s aggregate** (vs 97.3 M8 ZE), still far from the ~240 goal. Remaining blocker is draft acceptance on long
-contexts: DFlash only attends its 2,048-token draft KV window while target uses 24k sparse history; contiguous draft
-window extension (2,304/2,560/8,192) degraded acceptance (draft trained at 2,048). Candidate score rejection is valid
-but limited by poorly calibrated DFlash ranking scores. Next needed: HiDraft-style archived evidence rows (sample
-1/16 positions, stage <=256 selected old draft KV rows) or a candidate tree, plus sparse/dense validation at 512k
-itself (dense 512k prefill would cost ~32 min; sparse prefill was 1075 s).
+(64k unique direct: 205.2 tok/s vs M8 ZE 149.4; M8 reject 179.8), and sparse prefill cut 128k prefill from
+326.5 s to 270.4 s. Under the orchestrator cap 1500 MHz at long chat (67,564 tokens) the best config is now
+**130.6 tok/s aggregate** (M4 reject QT1.2 DOT0 + sparse prefill; vs 127.9 previous, 97.3 M8 ZE), still far from the
+~240 goal. With M=4 the hard ceiling is 4 tokens/step/slot: reaching 240 tok/s at ~60 ms/step needs ~85-90% draft
+acceptance, while hard chat prompts are at 28-48%. Remaining blocker is draft quality/acceptance on open-ended long
+chat, not the clock cap or sparse context (dense vs sparse 128k is 64/64 identical; HiDraft staging and window
+extension both degrade acceptance).
 
 ## Notes / limits
 
