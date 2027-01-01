@@ -2953,6 +2953,10 @@ inline bool launch_gen_tiled_tc_impl(
         if (sk > 1) {
             if (T <= 8) {
                 detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 1, true><<<dim3(gx64, sk, 1), 128, 0, s>>>(wt, xq, part_buf, K, N, T, sk);
+            } else if (T <= 16) {
+                detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 2, true><<<dim3(gx64, sk, 1), 128, 0, s>>>(wt, xq, part_buf, K, N, T, sk);
+            } else if (T <= 32) {
+                detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 4, true><<<dim3(gx64, sk, 1), 128, 0, s>>>(wt, xq, part_buf, K, N, T, sk);
             } else {
                 detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 2, true><<<dim3(gx64, sk, gy16), 128, 0, s>>>(wt, xq, part_buf, K, N, T, sk);
             }
@@ -2966,12 +2970,20 @@ inline bool launch_gen_tiled_tc_impl(
             const unsigned gx32 = static_cast<unsigned>((N + 31) / 32);
             if (T <= 8) {
                 detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 2, 2, 1><<<dim3(gx32, 1), 128, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
+            } else if (T <= 16) {
+                detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 2, 2, 2><<<dim3(gx32, 1), 128, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
+            } else if (T <= 32) {
+                detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 2, 2, 4><<<dim3(gx32, 1), 128, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
             } else {
                 detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 2, 2, 2><<<dim3(gx32, gy16), 128, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
             }
         } else {
             if (T <= 8) {
                 detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 1><<<dim3(gx64, 1), 256, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
+            } else if (T <= 16) {
+                detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
+            } else if (T <= 32) {
+                detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 4><<<dim3(gx64, 1), 256, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
             } else {
                 detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 2><<<dim3(gx64, gy16), 256, 0, s>>>(wt, Y, N, nullptr, nullptr, 0, xq, K, T);
             }
@@ -2980,6 +2992,10 @@ inline bool launch_gen_tiled_tc_impl(
     }
     if (T <= 8) {
         detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 1, false><<<dim3(gx64, 1), 128, 0, s>>>(wt, xq, Y, K, N, T, 1);
+    } else if (T <= 16) {
+        detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 2, false><<<dim3(gx64, 1), 128, 0, s>>>(wt, xq, Y, K, N, T, 1);
+    } else if (T <= 32) {
+        detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 4, false><<<dim3(gx64, 1), 128, 0, s>>>(wt, xq, Y, K, N, T, 1);
     } else {
         detail::k_gen_tiled_tc<KIND, MODE, ChunkT, 4, 2, false><<<dim3(gx64, gy16), 128, 0, s>>>(wt, xq, Y, K, N, T, 1);
     }
@@ -3020,6 +3036,10 @@ inline bool launch_gen_tiled_ffn_gu_impl(
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
     if (T <= 8) {
         detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 1><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+    } else if (T <= 16) {
+        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 2><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+    } else if (T <= 32) {
+        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 4><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
     } else {
         detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 2><<<dim3(gx32, gy16), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
     }
@@ -3094,6 +3114,10 @@ inline bool launch_gen_tiled_pair_impl(
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
     if (T <= 8) {
         detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 1><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+    } else if (T <= 16) {
+        detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+    } else if (T <= 32) {
+        detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 4><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
     } else {
         detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 2><<<dim3(gx64, gy16), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
     }
@@ -3245,6 +3269,12 @@ inline bool launch_r4_tiled_hetero_pair_tc(
     if (T <= 8) {
         detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 1><<<dim3(gx64, 1), 256, 0, s>>>(
             mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+    } else if (T <= 16) {
+        detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(
+            mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+    } else if (T <= 32) {
+        detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 4><<<dim3(gx64, 1), 256, 0, s>>>(
+            mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
     } else {
         detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 2><<<dim3(gx64, gy16), 256, 0, s>>>(
             mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
@@ -3267,6 +3297,10 @@ inline bool launch_r4_tiled_ffn_gu_hetero_tc(
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
     if (T <= 8) {
         detail::k_r4_tiled_ffn_gu_hetero_q8_1<1><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+    } else if (T <= 16) {
+        detail::k_r4_tiled_ffn_gu_hetero_q8_1<2><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+    } else if (T <= 32) {
+        detail::k_r4_tiled_ffn_gu_hetero_q8_1<4><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
     } else {
         detail::k_r4_tiled_ffn_gu_hetero_q8_1<2><<<dim3(gx32, gy16), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
     }

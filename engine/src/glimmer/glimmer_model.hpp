@@ -89,6 +89,7 @@ struct GpuMatrix {
     bool   packed = false;          // Volta (sm_70) 16-row tiles: Q4_K (glimmer_v70) or low-bit (glimmer_tiles70)
     int    tiles_kind = 0;          // tiles70::Kind (0 = kNone -> Q4_K when packed == true)
     int    sm86_tiled_kind = 0;     // tiled86::TiledKind (0=none, 1=Q4_K 144B, 2=Q6_K 210B lossless MMA tiles)
+    std::shared_ptr<std::vector<uint8_t>> host_raw_backup; // raw GPU weight copy kept in host RAM when reclaimed
     bool packed_q4k() const noexcept { return packed && tiles_kind == 0; }
 };
 
