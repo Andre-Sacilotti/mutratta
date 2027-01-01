@@ -18,6 +18,7 @@
 //      Drop-in compatible with `strata::glimmer::kernels::launch_gqa_split_reduce`.
 
 #include <cuda_fp16.h>
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -2765,6 +2766,13 @@ inline bool launch_gqa16_paged_splitk_tc_multirow(
         if (num_splits > tiles) num_splits = tiles;
         if (num_splits > max_splits_buf) num_splits = max_splits_buf;
         if (num_splits < 1) num_splits = 1;
+        static const int mrow_splits_override = []() {
+            const char* e = std::getenv("GLIMMER_MROW_SPLITS");
+            return e ? std::atoi(e) : 0;
+        }();
+        if (mrow_splits_override > 0) {
+            num_splits = std::max(1, std::min(tiles, std::min(max_splits_buf, mrow_splits_override)));
+        }
     }
 
     const dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>(n_slots * n_groups), static_cast<unsigned>(num_splits));

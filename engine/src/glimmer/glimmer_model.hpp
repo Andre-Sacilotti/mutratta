@@ -196,6 +196,8 @@ public:
     GpuVec output_norm;
     GpuMatrix output_weight;
     GpuMatrix output_weight_draft; // alias of output_weight when draft_device == tail_dev
+    GpuMatrix output_weight_lo;  // optional vocab-half shard view (first half tiles on GPU0)
+    GpuMatrix output_weight_hi;  // optional vocab-half shard mirror (second half tiles on GPU1)
 
     // Optional DFlash-2 drafter weights (resident on draft_device; selector pred/succ may live in host RAM)
     int draft_device = 0;

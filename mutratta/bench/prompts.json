@@ -1,0 +1,9 @@
+{
+  "short": {
+    "code": "Write a Python implementation of a thread-safe LRU cache with per-entry TTL and an O(1) get/put path. Include type hints and a compact unittest suite. Return the code and a brief explanation.",
+    "code_debug": "Debug this Python code. Explain the root cause and give a corrected version that preserves the original API.\n\n```python\ndef group_by_key(items, key):\n    out = {}\n    for item in items:\n        out.setdefault(key(item), []).append(item)\n    return out\n\ndef merge_counts(parts, default={}):\n    result = default\n    for part in parts:\n        for k, v in part.items():\n            result[k] = result.get(k, 0) + v\n    return result\n```\n\nThe caller reports that unrelated calls to merge_counts leak counts into each other, and that group_by_key occasionally crashes with TypeError when a key is missing from an item.",
+    "prose_explain": "Explain in clear prose how L2 cache coherence and memory bandwidth affect speculative decoding on consumer GPUs. Use two or three paragraphs and avoid unnecessary jargon.",
+    "prose_essay": "Write a short essay of about 220 words on why local large-language-model inference is often limited by memory bandwidth rather than raw FLOPs. Use concrete examples."
+  },
+  "long": {}
+}

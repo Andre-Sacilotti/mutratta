@@ -1,0 +1,14 @@
+code           (code ): KL 0.00017  top-1 99.2%  positions=128
+code_debug     (code ): KL 0.00011  top-1 98.4%  positions=128
+prose_explain  (prose): KL 0.00036  top-1 95.3%  positions=128
+prose_essay    (prose): KL 0.00024  top-1 97.7%  positions=128
+MUTRATTA vs Strata: KL mean 0.00022, median of prompts 0.00021, top-1 97.7% over 512 positions
+  code : KL 0.00014  top-1 98.8%
+  prose: KL 0.00030  top-1 96.5%
+code           (code ): KL 0.00017  top-1 99.2%  positions=128
+code_debug     (code ): KL 0.00015  top-1 98.4%  positions=128
+prose_explain  (prose): KL 0.00045  top-1 95.3%  positions=128
+prose_essay    (prose): KL 0.00012  top-1 97.7%  positions=128
+Strata vs MUTRATTA: KL mean 0.00022, median of prompts 0.00016, top-1 97.7% over 512 positions
+  code : KL 0.00016  top-1 98.8%
+  prose: KL 0.00029  top-1 96.5%

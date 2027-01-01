@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_kernels.cuh - CUDA kernels for Muse-Glimmer 1.5 GGUF + DFlash-2
 
 #include <cuda_bf16.h>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -7495,7 +7496,7 @@ inline void launch_logits_epilogue_argmax(
 __global__ void __launch_bounds__(256) k_logits_epilogue_topk16_s1(
     const float* __restrict__ logits, DraftCand* __restrict__ part,
     uint8_t* __restrict__ part_cnt, int vocab, int splits,
-    float scale, float softcap) {
+    float scale, float softcap, const float* __restrict__ row_thresh = nullptr) {
     const int sp = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const float* lr = logits + static_cast<size_t>(row) * vocab;
@@ -7509,9 +7510,11 @@ __global__ void __launch_bounds__(256) k_logits_epilogue_topk16_s1(
     if (lane == 0) w_cnt[warp] = 0;
     __syncwarp();
 
+    const bool seeded = (row_thresh != nullptr);
     auto insert_cand = [&](float cv, int ci, float& thresh, int& last_id, uint8_t& cnt) {
         if (isnan(cv)) return;
-        const bool enters = (cnt < 16) || (cv > thresh) || (cv == thresh && ci < last_id);
+        const bool enters = seeded ? ((cv > thresh) || (cv == thresh && ci < last_id))
+                                   : ((cnt < 16) || (cv > thresh) || (cv == thresh && ci < last_id));
         if (enters) {
             if (lane == 0) {
                 DraftCand* wc = w_cand[warp];
@@ -7544,8 +7547,8 @@ __global__ void __launch_bounds__(256) k_logits_epilogue_topk16_s1(
     const float4* lr4 = reinterpret_cast<const float4*>(lr);
 
     uint8_t cnt = 0;
-    float thresh = -INFINITY;
-    int last_id = 0;
+    float thresh = seeded ? row_thresh[row] : -INFINITY;
+    int last_id = seeded ? 0x7fffffff : 0;
     for (int base4 = s4; base4 < e4; base4 += 256) {
         const int i4 = base4 + tid;
         float4 v = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
@@ -7556,7 +7559,7 @@ __global__ void __launch_bounds__(256) k_logits_epilogue_topk16_s1(
             v.z = glimmer_logit_epilogue(raw.z, scale, softcap);
             v.w = glimmer_logit_epilogue(raw.w, scale, softcap);
         }
-        const bool not_full = (cnt < 16);
+        const bool not_full = (cnt < 16) && !seeded;
         const int id0 = i4 << 2;
         const bool ok0 = !isnan(v.x) && (not_full || v.x > thresh || (v.x == thresh && id0 < last_id));
         const bool ok1 = !isnan(v.y) && (not_full || v.y > thresh || (v.y == thresh && (id0 + 1) < last_id));
@@ -7578,7 +7581,7 @@ __global__ void __launch_bounds__(256) k_logits_epilogue_topk16_s1(
     if (sp == splits - 1 && (vocab & 3) != 0) {
         const int i = (v4 << 2) + tid;
         const float v = (i < vocab) ? glimmer_logit_epilogue(lr[i], scale, softcap) : -INFINITY;
-        const bool not_full = (cnt < 16);
+        const bool not_full = (cnt < 16) && !seeded;
         unsigned int mask = __ballot_sync(
             0xffffffffu, (i < vocab) && !isnan(v) && (not_full || v > thresh || (v == thresh && i < last_id)));
         while (mask) {
@@ -7716,14 +7719,66 @@ __global__ void __launch_bounds__(256) k_logits_epilogue_topk16(
     }
 }
 
+inline bool fast_topk16_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("GLIMMER_NO_FAST_TOPK16");
+        return !(e && std::atoi(e) != 0);
+    }();
+    return v;
+}
+
+__device__ __forceinline__ float topk16_sort_key(float v) {
+    return isnan(v) ? -INFINITY : v;
+}
+
+// One block per row: sort first 4096 epilogue logits (ascending) and emit a lower-bound
+// threshold (16th largest of the sample) used to seed the exact split top-16 kernel.
+__global__ void __launch_bounds__(256) k_logits_epilogue_topk16_sample(
+    const float* __restrict__ logits, float* __restrict__ thresholds,
+    int vocab, int sample_n, float scale, float softcap) {
+    constexpr int kN = 4096;
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ float s[kN];
+    const float* lr = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+    for (int i = tid; i < kN; i += 256) {
+        float v = -INFINITY;
+        if (i < sample_n && i < vocab) v = topk16_sort_key(glimmer_logit_epilogue(lr[i], scale, softcap));
+        s[i] = v;
+    }
+    __syncthreads();
+    for (int k = 2; k <= kN; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < kN; i += 256) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool ascending = ((i & k) == 0);
+                    const float a = s[i], b = s[ixj];
+                    const bool swap = ascending ? (a > b) : (a < b);
+                    if (swap) { s[i] = b; s[ixj] = a; }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid == 0) thresholds[row] = s[kN - 16];
+}
+
 inline void launch_logits_epilogue_topk16(
     const float* raw_logits, DraftCand* part_scratch, uint8_t* part_cnt_scratch,
     DraftCand* out_cands, uint8_t* out_cnt,
-    int T, int vocab, float logit_scale, float logit_softcap, cudaStream_t stream) {
+    int T, int vocab, float logit_scale, float logit_softcap, cudaStream_t stream,
+    float* thresh_scratch = nullptr) {
     if ((vocab & 3) == 0 && part_scratch != nullptr && part_cnt_scratch != nullptr) {
         constexpr int kSplits = 16;
+        const bool use_fast = fast_topk16_enabled() && thresh_scratch != nullptr && T > 0 && vocab >= 4096;
+        if (use_fast) {
+            k_logits_epilogue_topk16_sample<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+                raw_logits, thresh_scratch, vocab, std::min(vocab, 4096), logit_scale, logit_softcap);
+        }
         k_logits_epilogue_topk16_s1<<<dim3(kSplits, static_cast<unsigned>(T)), 256, 0, stream>>>(
-            raw_logits, part_scratch, part_cnt_scratch, vocab, kSplits, logit_scale, logit_softcap);
+            raw_logits, part_scratch, part_cnt_scratch, vocab, kSplits, logit_scale, logit_softcap,
+            use_fast ? thresh_scratch : nullptr);
         k_topk16_s2<<<static_cast<unsigned>(T), 32, 0, stream>>>(
             part_scratch, part_cnt_scratch, out_cands, kSplits, vocab, out_cnt);
     } else {
@@ -7746,13 +7801,15 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
     float* __restrict__ out_norm,           // [rows - norm_row_start, H] or nullptr
     Q81BlockRaw* __restrict__ out_q8_1,     // [rows - norm_row_start, H / 32] or nullptr
     int rows, int H, int side, float eps,
-    int norm_row_start = 0) {
+    int norm_row_start = 0, int row_group = 0) {
     constexpr int kWarps = 16;
     const int b = static_cast<int>(blockIdx.x);
     if (b >= rows) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int b_in = (row_group > 0) ? (b % row_group) : b;
+    const int unit = (row_group > 0) ? (b / row_group) : 0;
     const size_t row_off = static_cast<size_t>(b) * H;
     const float* delta_b = delta + static_cast<size_t>(b) * 1664 + side * 832;
     const float* bk_cur = base + side * 2 * H;
@@ -7762,7 +7819,7 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
     __shared__ float warp_sum[kWarps];
 
     const bool use_smem = (H <= 8192);
-    const bool do_norm = (norm_w != nullptr && b >= norm_row_start);
+    const bool do_norm = (norm_w != nullptr && b_in >= norm_row_start);
     const int n_blks = H >> 5;
 
     float sq_sum = 0.0f;
@@ -7770,7 +7827,7 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
         const int c = (blk << 5) + lane;
         const int g = c >> 4;
         const float a = (__ldg(bk_cur + c) + __ldg(delta_b + g)) * branch[row_off + c];
-        const float p = (b == 0) ? 0.0f : ((__ldg(bk_prev + c) + __ldg(delta_b + 416 + g)) * branch[row_off - H + c]);
+        const float p = (b_in == 0) ? 0.0f : ((__ldg(bk_prev + c) + __ldg(delta_b + 416 + g)) * branch[row_off - H + c]);
         const float u = res_io[row_off + c] + (a + p);
         res_io[row_off + c] = u;
         if (do_norm) {
@@ -7782,7 +7839,7 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
     for (int c = (n_blks << 5) + tid; c < H; c += 512) {
         const int g = c >> 4;
         const float a = (__ldg(bk_cur + c) + __ldg(delta_b + g)) * branch[row_off + c];
-        const float p = (b == 0) ? 0.0f : ((__ldg(bk_prev + c) + __ldg(delta_b + 416 + g)) * branch[row_off - H + c]);
+        const float p = (b_in == 0) ? 0.0f : ((__ldg(bk_prev + c) + __ldg(delta_b + 416 + g)) * branch[row_off - H + c]);
         const float u = res_io[row_off + c] + (a + p);
         res_io[row_off + c] = u;
         if (do_norm) {
@@ -7806,7 +7863,9 @@ __global__ void __launch_bounds__(512) k_dflash_conv_add_rmsnorm_q8_1(
     __syncthreads();
     const float inv = warp_sum[0];
 
-    const int out_b = b - norm_row_start;
+    const int out_b = (row_group > 0)
+                          ? (unit * (row_group - norm_row_start) + (b_in - norm_row_start))
+                          : (b - norm_row_start);
     const size_t out_row_off = static_cast<size_t>(out_b) * H;
     const bool emit_q8 = (out_q8_1 != nullptr && (H & 31) == 0);
 
@@ -7848,11 +7907,11 @@ inline void launch_dflash_conv_add_rmsnorm_q8_1(
     float* res_io, const float* branch, const float* delta, const float* base,
     const float* norm_w, float* out_norm, Q81BlockRaw* out_q8_1,
     int rows, int H, int side, float eps, cudaStream_t stream,
-    int norm_row_start = 0) {
+    int norm_row_start = 0, int row_group = 0) {
     if (rows <= 0 || H <= 0) return;
     k_dflash_conv_add_rmsnorm_q8_1<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
         res_io, branch, delta, base, norm_w, out_norm, out_q8_1,
-        rows, H, side, eps, norm_row_start);
+        rows, H, side, eps, norm_row_start, row_group);
 }
 
 // Companion fused pre-QKV / pre-FFN conv(side=0) + Q8_1 quantization (eliminates separate k_quantize_q8_1).
@@ -7863,13 +7922,14 @@ __global__ void __launch_bounds__(512) k_dflash_conv_q8_1(
     const float* __restrict__ base,
     float* __restrict__ out_f32,          // [rows, H] or nullptr
     Q81BlockRaw* __restrict__ out_q8_1,   // [rows, H / 32] or nullptr
-    int rows, int H, int side) {
+    int rows, int H, int side, int row_group = 0) {
     constexpr int kWarps = 16;
     const int b = static_cast<int>(blockIdx.x);
     if (b >= rows) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int b_in = (row_group > 0) ? (b % row_group) : b;
     const size_t row_off = static_cast<size_t>(b) * H;
     const float* delta_b = delta + static_cast<size_t>(b) * 1664 + side * 832;
     const float* bk_cur = base + side * 2 * H;
@@ -7881,7 +7941,7 @@ __global__ void __launch_bounds__(512) k_dflash_conv_q8_1(
         const int c = (blk << 5) + lane;
         const int g = c >> 4;
         const float a = (__ldg(bk_cur + c) + __ldg(delta_b + g)) * x[row_off + c];
-        const float p = (b == 0) ? 0.0f : ((__ldg(bk_prev + c) + __ldg(delta_b + 416 + g)) * x[row_off - H + c]);
+        const float p = (b_in == 0) ? 0.0f : ((__ldg(bk_prev + c) + __ldg(delta_b + 416 + g)) * x[row_off - H + c]);
         const float v = a + p;
         if (out_f32 != nullptr) out_f32[row_off + c] = v;
         if (emit_q8) {
@@ -7910,10 +7970,10 @@ __global__ void __launch_bounds__(512) k_dflash_conv_q8_1(
 inline void launch_dflash_conv_q8_1(
     const float* x, const float* delta, const float* base,
     float* out_f32, Q81BlockRaw* out_q8_1,
-    int rows, int H, int side, cudaStream_t stream) {
+    int rows, int H, int side, cudaStream_t stream, int row_group = 0) {
     if (rows <= 0 || H <= 0) return;
     k_dflash_conv_q8_1<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-        x, delta, base, out_f32, out_q8_1, rows, H, side);
+        x, delta, base, out_f32, out_q8_1, rows, H, side, row_group);
 }
 
 // 4. Batched Paged-KV GQA-16 Decode Attention (C1..C64) in ONE graph-capturable launch.
@@ -9292,6 +9352,375 @@ inline void launch_target_topk64_probs(
     if (rows <= 0 || !logits || !out_ids || !out_probs) return;
     k_target_topk64_probs<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
         logits, vocab, inv_temp, top_k, top_p, min_p, out_ids, out_probs);
+}
+
+// ---- Fast multi-split exact target top-64 sampling probabilities ----
+// Sample-threshold histogram -> candidate collect -> exact warp top-64 merge + softmax params.
+// Requires softcap > 0 and (vocab % 4) == 0; caller falls back to the single-block kernel otherwise.
+struct TargetTopkRowParam {
+    float inv_temp;
+    float top_p;
+    float min_p;
+    int32_t top_k;
+};
+struct TargetTopkBatchParams {
+    TargetTopkRowParam row[64];
+};
+static constexpr int kTopkCandCap = 8192;
+static constexpr int kTopkHistBins = 4096;
+static constexpr int kTopkSplits = 16;
+
+inline bool fast_target_topk64_ok(int rows, int vocab, float scale, float softcap) {
+    return rows > 0 && rows <= 64 && vocab > 0 && (vocab & 3) == 0 && scale > 0.0f && softcap > 0.0f;
+}
+
+__device__ __forceinline__ int topk_bin_of_f(float v, float lo, float inv_bin_w) {
+    const float f = (v - lo) * inv_bin_w;
+    int b = __float2int_rd(f);
+    b = max(0, min(kTopkHistBins - 1, b));
+    return b;
+}
+
+__global__ void __launch_bounds__(256) k_target_topk64_sample_bin(
+    const float* __restrict__ raw, int vocab, float scale, float softcap,
+    int32_t* __restrict__ out_bin, int32_t* __restrict__ out_cnt, uint8_t* __restrict__ out_ovf) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* lr = raw + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+    __shared__ int hist[kTopkHistBins];
+    for (int i = tid; i < kTopkHistBins; i += 256) hist[i] = 0;
+    __syncthreads();
+    const float lo = -softcap;
+    const float bin_w = (2.0f * softcap) / static_cast<float>(kTopkHistBins);
+    const float inv_bin_w = 1.0f / bin_w;
+    const int v4 = vocab >> 2;
+    const int n_samp = (v4 + 15) >> 4;
+    const float4* lr4 = reinterpret_cast<const float4*>(lr);
+    for (int j = tid; j < n_samp; j += 256) {
+        const int i4 = j << 4;
+        if (i4 >= v4) break;
+        const float4 r = __ldg(lr4 + i4);
+        const float vals[4] = {
+            glimmer_logit_epilogue(r.x, scale, softcap),
+            glimmer_logit_epilogue(r.y, scale, softcap),
+            glimmer_logit_epilogue(r.z, scale, softcap),
+            glimmer_logit_epilogue(r.w, scale, softcap)};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (isnan(vals[k])) continue;
+            const int b = topk_bin_of_f(vals[k], lo, inv_bin_w);
+            atomicAdd(&hist[b], 1);
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cum = 0;
+        int bsel = 0;
+        for (int b = kTopkHistBins - 1; b >= 0; --b) {
+            cum += hist[b];
+            if (cum >= 64) { bsel = b; break; }
+        }
+        out_bin[row] = bsel;
+        out_cnt[row] = 0;
+        out_ovf[row] = 0;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_target_topk64_collect(
+    const float* __restrict__ raw, int vocab, float scale, float softcap,
+    const int32_t* __restrict__ in_bin,
+    int32_t* __restrict__ cnt, uint8_t* __restrict__ ovf,
+    DraftCand* __restrict__ cand, int splits) {
+    const int row = static_cast<int>(blockIdx.y);
+    const int sp = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* lr = raw + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+    const int bsel = in_bin[row];
+    const float lo = -softcap;
+    const float bin_w = (2.0f * softcap) / static_cast<float>(kTopkHistBins);
+    const float inv_bin_w = 1.0f / bin_w;
+    const int v4 = vocab >> 2;
+    const int c4 = (v4 + splits - 1) / splits;
+    const int s4 = sp * c4;
+    const int e4 = min(v4, s4 + c4);
+    const float4* lr4 = reinterpret_cast<const float4*>(lr);
+    DraftCand* cbase = cand + static_cast<size_t>(row) * static_cast<size_t>(kTopkCandCap);
+    int* cntr = cnt + row;
+    for (int i4 = s4 + tid; i4 < e4; i4 += 256) {
+        const float4 r = __ldg(lr4 + i4);
+        const float vals[4] = {
+            glimmer_logit_epilogue(r.x, scale, softcap),
+            glimmer_logit_epilogue(r.y, scale, softcap),
+            glimmer_logit_epilogue(r.z, scale, softcap),
+            glimmer_logit_epilogue(r.w, scale, softcap)};
+        const int id0 = i4 << 2;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float v = vals[k];
+            if (isnan(v)) continue;
+            if (topk_bin_of_f(v, lo, inv_bin_w) >= bsel) {
+                const int pos = atomicAdd(cntr, 1);
+                if (pos < kTopkCandCap) {
+                    cbase[pos] = DraftCand{v, id0 + k};
+                } else {
+                    ovf[row] = 1;
+                }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void topk64_merge8_lists(
+    const DraftCand (&lists)[8][64], DraftCand* s_top) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    int ptr = 0;
+    DraftCand cur = (lane < 8) ? lists[lane][0] : DraftCand{-INFINITY, 0x7fffffff};
+    bool cur_valid = (lane < 8) && (cur.score > -INFINITY) && !isnan(cur.score);
+#pragma unroll 1
+    for (int k = 0; k < 64; ++k) {
+        int bval = cur_valid ? 1 : 0;
+        float bv = cur_valid ? cur.score : -INFINITY;
+        int bi = cur_valid ? cur.id : 0x7fffffff;
+        int bl = lane;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const int oval = __shfl_xor_sync(0xffffffffu, bval, off);
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            const int ol = __shfl_xor_sync(0xffffffffu, bl, off);
+            if (oval && (!bval || ov > bv || (ov == bv && oi < bi))) {
+                bval = oval; bv = ov; bi = oi; bl = ol;
+            }
+        }
+        bval = __shfl_sync(0xffffffffu, bval, 0);
+        bv = __shfl_sync(0xffffffffu, bv, 0);
+        bi = __shfl_sync(0xffffffffu, bi, 0);
+        bl = __shfl_sync(0xffffffffu, bl, 0);
+        if (lane == 0) {
+            s_top[k] = bval ? DraftCand{bv, bi} : DraftCand{-INFINITY, 0x7fffffff};
+        }
+        if (bval && cur_valid && lane == bl) {
+            ++ptr;
+            cur_valid = (ptr < 64) && (lists[lane][ptr].score > -INFINITY) &&
+                        !isnan(lists[lane][ptr].score);
+            cur = cur_valid ? lists[lane][ptr] : DraftCand{-INFINITY, 0x7fffffff};
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_target_topk64_finalize(
+    const float* __restrict__ raw, int vocab, float scale, float softcap,
+    const int32_t* __restrict__ in_cnt, const uint8_t* __restrict__ in_ovf,
+    const DraftCand* __restrict__ cand, TargetTopkBatchParams params,
+    int32_t* __restrict__ out_ids, float* __restrict__ out_probs) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const TargetTopkRowParam rp = params.row[row];
+    __shared__ DraftCand s_lists[8][64];
+    __shared__ DraftCand s_top[64];
+    __shared__ float s_prob[64];
+    const DraftCand nul{-INFINITY, 0x7fffffff};
+    for (int k = lane; k < 64; k += 32) s_lists[warp][k] = nul;
+    __syncwarp();
+    float thresh = -INFINITY;
+    int last_id = 0x7fffffff;
+    const bool use_fallback = (in_ovf[row] != 0);
+    if (!use_fallback) {
+        const int cnt = min(in_cnt[row], kTopkCandCap);
+        const DraftCand* cb = cand + static_cast<size_t>(row) * static_cast<size_t>(kTopkCandCap);
+        for (int base = 0; base < cnt; base += 256) {
+            const int idx = base + tid;
+            const DraftCand c = (idx < cnt) ? cb[idx] : DraftCand{-INFINITY, 0x7fffffff};
+            const bool hit = (idx < cnt) && !isnan(c.score) &&
+                             (c.score > thresh || (c.score == thresh && c.id < last_id));
+            uint32_t mask = __ballot_sync(0xffffffffu, hit);
+            while (mask) {
+                const int src = __ffs(mask) - 1;
+                mask &= mask - 1u;
+                const float cv = __shfl_sync(0xffffffffu, c.score, src);
+                const int ci = __shfl_sync(0xffffffffu, c.id, src);
+                warp_insert_top64(s_lists[warp], 64, cv, ci, thresh, last_id);
+            }
+        }
+    } else {
+        const float* lr = raw + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+        const int v4 = vocab >> 2;
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+        for (int base = 0; base < v4; base += 256) {
+            const int i4 = base + tid;
+            float4 r = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            if (i4 < v4) r = __ldg(lr4 + i4);
+            const int id0 = i4 << 2;
+            const float vals[4] = {
+                (i4 < v4) ? glimmer_logit_epilogue(r.x, scale, softcap) : -INFINITY,
+                (i4 < v4) ? glimmer_logit_epilogue(r.y, scale, softcap) : -INFINITY,
+                (i4 < v4) ? glimmer_logit_epilogue(r.z, scale, softcap) : -INFINITY,
+                (i4 < v4) ? glimmer_logit_epilogue(r.w, scale, softcap) : -INFINITY};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float v = vals[k];
+                const bool hit = (i4 < v4) && !isnan(v) &&
+                                 (v > thresh || (v == thresh && (id0 + k) < last_id));
+                uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                while (mask) {
+                    const int src = __ffs(mask) - 1;
+                    mask &= mask - 1u;
+                    const float cv = __shfl_sync(0xffffffffu, v, src);
+                    const int ci = __shfl_sync(0xffffffffu, id0 + k, src);
+                    warp_insert_top64(s_lists[warp], 64, cv, ci, thresh, last_id);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0) topk64_merge8_lists(s_lists, s_top);
+    __syncthreads();
+    if (tid != 0) return;
+    int32_t* oid = out_ids + static_cast<size_t>(row) * 64u;
+    float* opr = out_probs + static_cast<size_t>(row) * 64u;
+    if (!(rp.top_k > 0 && rp.top_k <= 64 && rp.top_k < vocab)) {
+        for (int j = 0; j < 64; ++j) { oid[j] = -1; opr[j] = 0.0f; }
+        return;
+    }
+    const float row_max = s_top[0].score;
+    if (isnan(row_max) || row_max == -INFINITY) {
+        for (int j = 0; j < 64; ++j) { oid[j] = -1; opr[j] = 0.0f; }
+        return;
+    }
+    const float min_cut = (rp.min_p > 0.0f) ? (row_max + logf(rp.min_p) / rp.inv_temp) : -INFINITY;
+    int n_keep = 0;
+    for (int j = 0; j < rp.top_k; ++j) {
+        const DraftCand c = s_top[j];
+        if (c.id < 0 || c.id >= vocab || isnan(c.score) || c.score == -INFINITY) break;
+        if (j > 0 && c.score < min_cut) break;
+        s_prob[j] = safe_logit_weight_f(c.score, row_max, rp.inv_temp);
+        ++n_keep;
+    }
+    double z = 0.0;
+    for (int j = 0; j < n_keep; ++j) z += static_cast<double>(s_prob[j]);
+    if (rp.top_p < 1.0f && z > 0.0 && n_keep > 1) {
+        double cum = 0.0;
+        int keep_p = 0;
+        for (int j = 0; j < n_keep; ++j) {
+            cum += static_cast<double>(s_prob[j]);
+            keep_p = j + 1;
+            if (cum >= static_cast<double>(rp.top_p) * z) break;
+        }
+        n_keep = keep_p;
+    }
+    double total = 0.0;
+    for (int j = 0; j < n_keep; ++j) total += static_cast<double>(s_prob[j]);
+    const float inv_z = (total > 0.0) ? static_cast<float>(1.0 / total) : 0.0f;
+    for (int j = 0; j < 64; ++j) {
+        if (j < n_keep) {
+            oid[j] = s_top[j].id;
+            opr[j] = s_prob[j] * inv_z;
+        } else {
+            oid[j] = -1;
+            opr[j] = 0.0f;
+        }
+    }
+}
+
+inline void launch_target_topk64_probs_fast(
+    const float* raw_logits, int rows, int vocab, float scale, float softcap,
+    const TargetTopkBatchParams& params,
+    int32_t* d_bin, int32_t* d_cnt, uint8_t* d_ovf, DraftCand* d_cand,
+    int32_t* out_ids, float* out_probs, cudaStream_t stream) {
+    if (!fast_target_topk64_ok(rows, vocab, scale, softcap)) return;
+    k_target_topk64_sample_bin<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        raw_logits, vocab, scale, softcap, d_bin, d_cnt, d_ovf);
+    k_target_topk64_collect<<<dim3(static_cast<unsigned>(kTopkSplits), static_cast<unsigned>(rows)), 256, 0, stream>>>(
+        raw_logits, vocab, scale, softcap, d_bin, d_cnt, d_ovf, d_cand, kTopkSplits);
+    k_target_topk64_finalize<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        raw_logits, vocab, scale, softcap, d_cnt, d_ovf, d_cand, params, out_ids, out_probs);
+}
+
+// Finalize sorted top-64 candidates for one vocabulary half (no softmax; merged on host).
+__global__ void __launch_bounds__(256) k_target_topk64_finalize_half(
+    const float* __restrict__ raw, int vocab, float scale, float softcap,
+    const int32_t* __restrict__ in_cnt, const uint8_t* __restrict__ in_ovf,
+    const DraftCand* __restrict__ cand, DraftCand* __restrict__ out_cands) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ DraftCand s_lists[8][64];
+    __shared__ DraftCand s_top[64];
+    const DraftCand nul{-INFINITY, 0x7fffffff};
+    for (int k = lane; k < 64; k += 32) s_lists[warp][k] = nul;
+    __syncwarp();
+    float thresh = -INFINITY;
+    int last_id = 0x7fffffff;
+    const bool use_fallback = (in_ovf[row] != 0);
+    if (!use_fallback) {
+        const int cnt = min(in_cnt[row], kTopkCandCap);
+        const DraftCand* cb = cand + static_cast<size_t>(row) * static_cast<size_t>(kTopkCandCap);
+        for (int base = 0; base < cnt; base += 256) {
+            const int idx = base + tid;
+            const DraftCand c = (idx < cnt) ? cb[idx] : DraftCand{-INFINITY, 0x7fffffff};
+            const bool hit = (idx < cnt) && !isnan(c.score) &&
+                             (c.score > thresh || (c.score == thresh && c.id < last_id));
+            uint32_t mask = __ballot_sync(0xffffffffu, hit);
+            while (mask) {
+                const int src = __ffs(mask) - 1;
+                mask &= mask - 1u;
+                const float cv = __shfl_sync(0xffffffffu, c.score, src);
+                const int ci = __shfl_sync(0xffffffffu, c.id, src);
+                warp_insert_top64(s_lists[warp], 64, cv, ci, thresh, last_id);
+            }
+        }
+    } else {
+        const float* lr = raw + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+        const int v4 = vocab >> 2;
+        const float4* lr4 = reinterpret_cast<const float4*>(lr);
+        for (int base = 0; base < v4; base += 256) {
+            const int i4 = base + tid;
+            float4 r = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            if (i4 < v4) r = __ldg(lr4 + i4);
+            const int id0 = i4 << 2;
+            const float vals[4] = {
+                (i4 < v4) ? glimmer_logit_epilogue(r.x, scale, softcap) : -INFINITY,
+                (i4 < v4) ? glimmer_logit_epilogue(r.y, scale, softcap) : -INFINITY,
+                (i4 < v4) ? glimmer_logit_epilogue(r.z, scale, softcap) : -INFINITY,
+                (i4 < v4) ? glimmer_logit_epilogue(r.w, scale, softcap) : -INFINITY};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float v = vals[k];
+                const bool hit = (i4 < v4) && !isnan(v) &&
+                                 (v > thresh || (v == thresh && (id0 + k) < last_id));
+                uint32_t mask = __ballot_sync(0xffffffffu, hit);
+                while (mask) {
+                    const int src = __ffs(mask) - 1;
+                    mask &= mask - 1u;
+                    const float cv = __shfl_sync(0xffffffffu, v, src);
+                    const int ci = __shfl_sync(0xffffffffu, id0 + k, src);
+                    warp_insert_top64(s_lists[warp], 64, cv, ci, thresh, last_id);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0) topk64_merge8_lists(s_lists, s_top);
+    __syncthreads();
+    if (tid < 64) {
+        out_cands[static_cast<size_t>(row) * 64u + tid] = s_top[tid];
+    }
+}
+
+inline void launch_target_topk64_half(
+    const float* raw_logits, int rows, int vocab_half, float scale, float softcap,
+    int32_t* d_bin, int32_t* d_cnt, uint8_t* d_ovf, DraftCand* d_cand,
+    DraftCand* out_cands, cudaStream_t stream) {
+    if (!fast_target_topk64_ok(rows, vocab_half, scale, softcap)) return;
+    k_target_topk64_sample_bin<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        raw_logits, vocab_half, scale, softcap, d_bin, d_cnt, d_ovf);
+    k_target_topk64_collect<<<dim3(static_cast<unsigned>(kTopkSplits), static_cast<unsigned>(rows)), 256, 0, stream>>>(
+        raw_logits, vocab_half, scale, softcap, d_bin, d_cnt, d_ovf, d_cand, kTopkSplits);
+    k_target_topk64_finalize_half<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        raw_logits, vocab_half, scale, softcap, d_cnt, d_ovf, d_cand, out_cands);
 }
 
 } // namespace strata::glimmer::kernels

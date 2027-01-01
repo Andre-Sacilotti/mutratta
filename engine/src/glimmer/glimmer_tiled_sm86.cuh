@@ -30,9 +30,39 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::glimmer::tiled86 {
+
+inline bool tune_p4_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("GLIMMER_ENABLE_P4");
+        return e && std::atoi(e) != 0;
+    }();
+    return v;
+}
+inline bool tune_pair2_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("GLIMMER_ENABLE_PAIR2");
+        return e && std::atoi(e) != 0;
+    }();
+    return v;
+}
+inline bool tune_sk_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("GLIMMER_NO_SKTUNE");
+        return !(e && std::atoi(e) != 0);
+    }();
+    return v;
+}
+inline bool tune_q4k_m4k2_enabled() {
+    static const bool v = []() {
+        const char* e = std::getenv("GLIMMER_NO_M4K2");
+        return !(e && std::atoi(e) != 0);
+    }();
+    return v;
+}
 
 enum TiledKind : int {
     kNone  = 0,
@@ -315,6 +345,68 @@ __device__ __forceinline__ void stage_act_1s(
     }
 }
 
+__device__ __forceinline__ void cp_async4_bytes(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(s), "l"(gmem_src) : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(smem_dst) = *reinterpret_cast<const uint32_t*>(gmem_src);
+#endif
+}
+__device__ __forceinline__ void cp_async_commit_group() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void cp_async_wait_all() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_all;\n" ::: "memory");
+#endif
+}
+
+// Async issue: copy 32B qs words via cp.async and low half of ds via regular load/store.
+template <int BN>
+__device__ __forceinline__ void issue_stage_act_1s_async(
+    const Q81Block* __restrict__ xq_tile, int chunk, int tid, int nthreads, int nb32, int T_cur,
+    int8_t (&sxq)[BN][272], __half (&sdx)[8][BN]) {
+    for (int idx = tid; idx < BN * 8; idx += nthreads) {
+        const int tk = idx >> 3, b = idx & 7;
+        if (tk < T_cur) {
+            const Q81Block& blk = xq_tile[static_cast<size_t>(tk) * nb32 + chunk * 8 + b];
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(blk.qs);
+            int8_t* dst = &sxq[tk][b * 32];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) cp_async4_bytes(dst + w * 4, s32 + w);
+            sdx[b][tk] = __low2half(__ldg(&blk.ds));
+        } else {
+            uint4* dst4 = reinterpret_cast<uint4*>(&sxq[tk][b * 32]);
+            dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+            dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            sdx[b][tk] = __float2half(0.0f);
+        }
+    }
+    cp_async_commit_group();
+}
+
+// Finish missing scale-sum (sxs) after cp.async wait, reading own copied shared words.
+template <int BN>
+__device__ __forceinline__ void finish_stage_act_sxs_async(
+    int tid, int nthreads, int T_cur,
+    const int8_t (&sxq)[BN][272], const __half (&sdx)[8][BN], float (&sxs)[8][BN]) {
+    for (int idx = tid; idx < BN * 8; idx += nthreads) {
+        const int tk = idx >> 3, b = idx & 7;
+        if (tk < T_cur) {
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(&sxq[tk][b * 32]);
+            int qsum = tc16_dp4a(0x01010101, static_cast<int>(s32[0]), 0);
+#pragma unroll
+            for (int w = 1; w < 8; ++w) qsum = tc16_dp4a(0x01010101, static_cast<int>(s32[w]), qsum);
+            sxs[b][tk] = __half2float(sdx[b][tk]) * static_cast<float>(qsum);
+        } else {
+            sxs[b][tk] = 0.0f;
+        }
+    }
+}
+
 template <int NTILES>
 __device__ __forceinline__ void q4k_tiled_chunk_mma(
     const Q4KTiledChunk& wc,
@@ -324,18 +416,18 @@ __device__ __forceinline__ void q4k_tiled_chunk_mma(
     float (&acc)[NTILES][4],
     int lane, int g, int tig) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint4 m0v = __ldg(&wc.meta[g]);
-    const uint4 m1v = __ldg(&wc.meta[g + 8]);
+    const uint4 m0v = __ldcs(&wc.meta[g]);
+    const uint4 m1v = __ldcs(&wc.meta[g + 8]);
     const half2 dm0 = *reinterpret_cast<const half2*>(&m0v.x);
     const half2 dm1 = *reinterpret_cast<const half2*>(&m1v.x);
     const float d0 = __low2float(dm0), dm0_f = __high2float(dm0);
     const float d1 = __low2float(dm1), dm1_f = __high2float(dm1);
-    uint4 q_cur = __ldg(&wc.qs[0][lane]);
+    uint4 q_cur = __ldcs(&wc.qs[0][lane]);
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         uint4 q_nxt;
-        if (j < 3) q_nxt = __ldg(&wc.qs[j + 1][lane]);
+        if (j < 3) q_nxt = __ldcs(&wc.qs[j + 1][lane]);
         float s0_lo, mn0_lo, s0_hi, mn0_hi, s1_lo, mn1_lo, s1_hi, mn1_hi;
         decode_k4_pair(m0v.y, m0v.z, m0v.w, j, s0_lo, mn0_lo, s0_hi, mn0_hi);
         decode_k4_pair(m1v.y, m1v.z, m1v.w, j, s1_lo, mn1_lo, s1_hi, mn1_hi);
@@ -593,10 +685,10 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_q4k_tiled_multi_intra_s
 }
 
 // ============================================================================
-// 5. Q4_K Tiled Fused FFN Gate + Up + SwiGLU -> Q8_1 (BM=32, 128t, 5.1 KiB SMEM, 808 GB/s!)
+// 5. Q4_K Tiled Fused FFN Gate + Up + SwiGLU -> Q8_1 (P tiles/block, double-buffered act)
 // ============================================================================
-template <int NTILES>
-__global__ void __launch_bounds__(128) k_q4k_tiled_ffn_gu_q8_1(
+template <int NTILES, int P>
+__global__ void __launch_bounds__(P * 64, (P == 2 && NTILES == 2) ? 9 : 1) k_q4k_tiled_ffn_gu_q8_1(
     const Q4KTiledChunk* __restrict__ wg, const Q4KTiledChunk* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
@@ -610,31 +702,46 @@ __global__ void __launch_bounds__(128) k_q4k_tiled_ffn_gu_q8_1(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
     const int chunks = n_in >> 8, nb32 = n_in >> 5;
-    const int is_u = warp >> 1;      // 0 = gate, 1 = up
-    const int half16 = warp & 1;     // 0 = rows 0..15, 1 = rows 16..31
-    const int tile = static_cast<int>(blockIdx.x) * 2 + half16;
+    const int is_u = warp / P;
+    const int tile_local = warp % P;
+    const int tile = static_cast<int>(blockIdx.x) * P + tile_local;
     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
 
     __shared__ union {
         struct {
-            alignas(16) int8_t sxq[BN][272];
-            alignas(16) __half sdx[8][BN];
-            alignas(16) float  sxs[8][BN];
+            alignas(16) int8_t sxq[2][BN][272];
+            alignas(16) __half sdx[2][8][BN];
+            alignas(16) float  sxs[2][8][BN];
         } act;
-        float gu[2][BN][32];
+        float gu[2][BN][P * 16];
     } u;
 
     float acc[NTILES][4] = {};
     const Q4KTiledChunk* w_tile = (is_u ? wu : wg) + static_cast<size_t>(tile) * chunks;
 
+    int dbuf = 0;
+    issue_stage_act_1s_async<BN>(xq_tile, 0, tid, P * 64, nb32, T_cur, u.act.sxq[0], u.act.sdx[0]);
+    cp_async_wait_all();
+    finish_stage_act_sxs_async<BN>(tid, P * 64, T_cur, u.act.sxq[0], u.act.sdx[0], u.act.sxs[0]);
+    __syncthreads();
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        stage_act_1s<BN, true>(xq_tile, chunk, tid, 128, nb32, T_cur, u.act.sxq, u.act.sdx, u.act.sxs);
-        __syncthreads();
-        q4k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, u.act.sxs, acc, lane, g, tig);
-        __syncthreads();
+        if (chunk + 1 < chunks) {
+            issue_stage_act_1s_async<BN>(xq_tile, chunk + 1, tid, P * 64, nb32, T_cur,
+                                         u.act.sxq[dbuf ^ 1], u.act.sdx[dbuf ^ 1]);
+        }
+        q4k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[dbuf], u.act.sdx[dbuf],
+                                    u.act.sxs[dbuf], acc, lane, g, tig);
+        if (chunk + 1 < chunks) {
+            cp_async_wait_all();
+            finish_stage_act_sxs_async<BN>(tid, P * 64, T_cur,
+                                           u.act.sxq[dbuf ^ 1], u.act.sdx[dbuf ^ 1], u.act.sxs[dbuf ^ 1]);
+            __syncthreads();
+            dbuf ^= 1;
+        }
     }
+    __syncthreads();
 
-    const int lr0 = half16 * 16 + g, lr1 = lr0 + 8;
+    const int lr0 = tile_local * 16 + g, lr1 = lr0 + 8;
 #pragma unroll
     for (int nt = 0; nt < NTILES; ++nt) {
         const int t0 = nt * 8 + 2 * tig;
@@ -645,13 +752,16 @@ __global__ void __launch_bounds__(128) k_q4k_tiled_ffn_gu_q8_1(
     }
     __syncthreads();
 
+    constexpr int QB = P / 2;
+    const int qcol = warp % QB;
+    const int rowgrp = warp / QB;
     const int nb_out = n_out >> 5;
-    for (int tk = warp; tk < T_cur; tk += 4) {
-        const float gv = u.gu[0][tk][lane];
-        const float uv = u.gu[1][tk][lane];
+    const int blk_out = static_cast<int>(blockIdx.x) * QB + qcol;
+    for (int tk = rowgrp; tk < T_cur; tk += 4) {
+        const float gv = u.gu[0][tk][qcol * 32 + lane];
+        const float uv = u.gu[1][tk][qcol * 32 + lane];
         const float v = (gv / (1.0f + expf(-gv))) * uv;
-        Q81Block* dst = y_q8 + static_cast<size_t>(t_base + tk) * nb_out + blockIdx.x;
-        q81_write_warp_t86(v, lane, dst);
+        q81_write_warp_t86(v, lane, y_q8 + static_cast<size_t>(t_base + tk) * nb_out + blk_out);
     }
 #else
     (void)wg; (void)wu; (void)xq; (void)y_q8; (void)n_in; (void)n_out; (void)T;
@@ -1576,16 +1686,16 @@ __device__ __forceinline__ void r4_tiled_chunk_mma(
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const float d0 = __ldg(&wc.d_super[g]);
-    const float d1 = __ldg(&wc.d_super[g + 8]);
-    const uint32_t sc0_0 = __ldg(&wc.sc0[g]),     sc0_1 = __ldg(&wc.sc1[g]);
-    const uint32_t sc1_0 = __ldg(&wc.sc0[g + 8]), sc1_1 = __ldg(&wc.sc1[g + 8]);
-    uint4 q_cur = __ldg(&wc.qs[0][lane]);
+    const float d0 = __ldcs(&wc.d_super[g]);
+    const float d1 = __ldcs(&wc.d_super[g + 8]);
+    const uint32_t sc0_0 = __ldcs(&wc.sc0[g]),     sc0_1 = __ldcs(&wc.sc1[g]);
+    const uint32_t sc1_0 = __ldcs(&wc.sc0[g + 8]), sc1_1 = __ldcs(&wc.sc1[g + 8]);
+    uint4 q_cur = __ldcs(&wc.qs[0][lane]);
 
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         uint4 q_nxt;
-        if (j < 3) q_nxt = __ldg(&wc.qs[j + 1][lane]);
+        if (j < 3) q_nxt = __ldcs(&wc.qs[j + 1][lane]);
         const uint32_t s0_w = (j < 2) ? sc0_0 : sc0_1;
         const uint32_t s1_w = (j < 2) ? sc1_0 : sc1_1;
         const uint32_t sh = static_cast<uint32_t>((j & 1) * 16);
@@ -1662,16 +1772,16 @@ __device__ __forceinline__ void iq4xs_tiled_chunk_mma(
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint2 m0 = __ldg(&wc.meta[g]), m1 = __ldg(&wc.meta[g + 8]);
+    const uint2 m0 = __ldcs(&wc.meta[g]), m1 = __ldcs(&wc.meta[g + 8]);
     const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(m0.x & 0xFFFFu)));
     const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(m1.x & 0xFFFFu)));
     const uint32_t sh0 = m0.x >> 16, sh1 = m1.x >> 16;
     const uint32_t sl0 = m0.y, sl1 = m1.y;
-    uint4 q_cur = __ldg(&wc.qs[0][lane]);
+    uint4 q_cur = __ldcs(&wc.qs[0][lane]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         uint4 q_nxt;
-        if (j < 3) q_nxt = __ldg(&wc.qs[j + 1][lane]);
+        if (j < 3) q_nxt = __ldcs(&wc.qs[j + 1][lane]);
         auto do_b = [&](int b, uint32_t raw0, uint32_t raw1) {
             const int ls0 = static_cast<int>(((sl0 >> (4 * b)) & 15u) | (((sh0 >> (2 * b)) & 3u) << 4)) - 32;
             const int ls1 = static_cast<int>(((sl1 >> (4 * b)) & 15u) | (((sh1 >> (2 * b)) & 3u) << 4)) - 32;
@@ -1894,32 +2004,40 @@ __global__ void __launch_bounds__(NWARPS * 32) k_gen_tiled_tc(
         return;
     }
 
-    __shared__ alignas(16) int8_t  sxq[BN][272];
-    __shared__ alignas(16) __half  sdx[8][BN];
-    __shared__ alignas(16) int16_t sxs16[(KIND == kQ2K) ? 16 : 1][BN];
+    constexpr int NDB = (NTILES == 4) ? 1 : 2;
+    __shared__ alignas(16) int8_t  sxq[NDB][BN][272];
+    __shared__ alignas(16) __half  sdx[NDB][8][BN];
+    __shared__ alignas(16) int16_t sxs16[NDB][(KIND == kQ2K) ? 16 : 1][BN];
 
     float acc[NTILES][4] = {};
     const ChunkT* w_tile = weights + static_cast<size_t>(tile_ok ? tile : 0) * chunks;
 
+    int dbuf = 0;
     for (int chunk = c0; chunk < c1; ++chunk) {
         if constexpr (KIND == kQ2K) {
-            stage_act_1s_xs16<BN>(xq_tile, chunk, tid, NTHREADS, nb32, T_cur, sxq, sdx, sxs16);
+            stage_act_1s_xs16<BN>(xq_tile, chunk, tid, NTHREADS, nb32, T_cur,
+                                  sxq[dbuf], sdx[dbuf], sxs16[dbuf]);
         } else {
-            stage_act_1s<BN, false>(xq_tile, chunk, tid, NTHREADS, nb32, T_cur, sxq, sdx, nullptr);
+            stage_act_1s<BN, false>(xq_tile, chunk, tid, NTHREADS, nb32, T_cur,
+                                    sxq[dbuf], sdx[dbuf], nullptr);
         }
         __syncthreads();
         if (tile_ok) {
             if constexpr (KIND == kR4) {
-                r4_tiled_chunk_mma<MODE, NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+                r4_tiled_chunk_mma<MODE, NTILES>(w_tile[chunk], sxq[dbuf], sdx[dbuf], acc, lane, g, tig);
             } else if constexpr (KIND == kIQ4XS) {
-                iq4xs_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+                iq4xs_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq[dbuf], sdx[dbuf], acc, lane, g, tig);
             } else if constexpr (KIND == kQ3K) {
-                q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, acc, lane, g, tig);
+                q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq[dbuf], sdx[dbuf], acc, lane, g, tig);
             } else if constexpr (KIND == kQ2K) {
-                q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq, sdx, sxs16, acc, lane, g, tig);
+                q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], sxq[dbuf], sdx[dbuf], sxs16[dbuf], acc, lane, g, tig);
             }
         }
-        __syncthreads();
+        if constexpr (NDB == 1) {
+            __syncthreads();
+        } else {
+            dbuf ^= 1;
+        }
     }
 
     if (!tile_ok) return;
@@ -1971,9 +2089,9 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
 
     __shared__ union {
         struct {
-            alignas(16) int8_t  sxq[NW_K][BN][272];
-            alignas(16) __half  sdx[NW_K][8][BN];
-            alignas(16) int16_t sxs16[NW_K][(KIND == kQ2K) ? 16 : 1][BN];
+            alignas(16) int8_t  sxq[2][NW_K][BN][272];
+            alignas(16) __half  sdx[2][NW_K][8][BN];
+            alignas(16) int16_t sxs16[2][NW_K][(KIND == kQ2K) ? 16 : 1][BN];
         } act;
         float red[NTILE_M][NW_K][BN][17];
     } u;
@@ -1983,31 +2101,33 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
     const int grp_tid = wm * 32 + lane;
     constexpr int GRP_T = NTILE_M * 32;
 
+    int dbuf = 0;
     for (int chunk_base = 0; chunk_base < chunks; chunk_base += NW_K) {
         const int chunk = chunk_base + wk;
         if (chunk < chunks) {
             if constexpr (KIND == kQ2K) {
                 stage_act_1s_xs16<BN>(xq_tile, chunk, grp_tid, GRP_T, nb32, T_cur,
-                                      u.act.sxq[wk], u.act.sdx[wk], u.act.sxs16[wk]);
+                                      u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk], u.act.sxs16[dbuf][wk]);
             } else {
                 stage_act_1s<BN, false>(xq_tile, chunk, grp_tid, GRP_T, nb32, T_cur,
-                                        u.act.sxq[wk], u.act.sdx[wk], nullptr);
+                                        u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk], nullptr);
             }
         }
         __syncthreads();
         if (tile_ok && chunk < chunks) {
             if constexpr (KIND == kR4) {
-                r4_tiled_chunk_mma<MODE, NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+                r4_tiled_chunk_mma<MODE, NTILES>(w_tile[chunk], u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk], acc, lane, g, tig);
             } else if constexpr (KIND == kIQ4XS) {
-                iq4xs_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+                iq4xs_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk], acc, lane, g, tig);
             } else if constexpr (KIND == kQ3K) {
-                q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+                q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk], acc, lane, g, tig);
             } else if constexpr (KIND == kQ2K) {
-                q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], u.act.sxs16[wk], acc, lane, g, tig);
+                q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk], u.act.sxs16[dbuf][wk], acc, lane, g, tig);
             }
         }
-        __syncthreads();
+        dbuf ^= 1;
     }
+    __syncthreads();
 
     if (tile_ok) {
 #pragma unroll
@@ -2044,8 +2164,8 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
 #endif
 }
 
-template <int KIND, int MODE, typename ChunkT, int NTILES>
-__global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
+template <int KIND, int MODE, typename ChunkT, int NTILES, int P>
+__global__ void __launch_bounds__(P * 64) k_gen_tiled_ffn_gu_q8_1(
     const ChunkT* __restrict__ wg, const ChunkT* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
@@ -2059,42 +2179,58 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
     const int chunks = n_in >> 8, nb32 = n_in >> 5;
-    const int is_u = warp >> 1, half16 = warp & 1;
-    const int tile = static_cast<int>(blockIdx.x) * 2 + half16;
+    const int is_u = warp / P;
+    const int tile_local = warp % P;
+    const int tile = static_cast<int>(blockIdx.x) * P + tile_local;
     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
 
     __shared__ union {
         struct {
-            alignas(16) int8_t  sxq[BN][272];
-            alignas(16) __half  sdx[8][BN];
-            alignas(16) int16_t sxs16[(KIND == kQ2K) ? 16 : 1][BN];
+            alignas(16) int8_t  sxq[2][BN][272];
+            alignas(16) __half  sdx[2][8][BN];
+            alignas(16) int16_t sxs16[2][(KIND == kQ2K) ? 16 : 1][BN];
         } act;
-        float gu[2][BN][32];
+        float gu[2][BN][P * 16];
     } u;
 
     float acc[NTILES][4] = {};
     const ChunkT* w_tile = (is_u ? wu : wg) + static_cast<size_t>(tile) * chunks;
 
-    for (int chunk = 0; chunk < chunks; ++chunk) {
-        if constexpr (KIND == kQ2K) {
-            stage_act_1s_xs16<BN>(xq_tile, chunk, tid, 128, nb32, T_cur, u.act.sxq, u.act.sdx, u.act.sxs16);
-        } else {
-            stage_act_1s<BN, false>(xq_tile, chunk, tid, 128, nb32, T_cur, u.act.sxq, u.act.sdx, nullptr);
+    int dbuf = 0;
+    if constexpr (KIND == kQ2K) {
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            stage_act_1s_xs16<BN>(xq_tile, chunk, tid, P * 64, nb32, T_cur,
+                                  u.act.sxq[dbuf], u.act.sdx[dbuf], u.act.sxs16[dbuf]);
+            __syncthreads();
+            q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[dbuf], u.act.sdx[dbuf], u.act.sxs16[dbuf], acc, lane, g, tig);
+            dbuf ^= 1;
         }
+    } else {
+        issue_stage_act_1s_async<BN>(xq_tile, 0, tid, P * 64, nb32, T_cur, u.act.sxq[0], u.act.sdx[0]);
+        cp_async_wait_all();
         __syncthreads();
-        if constexpr (KIND == kR4) {
-            r4_tiled_chunk_mma<MODE, NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, acc, lane, g, tig);
-        } else if constexpr (KIND == kIQ4XS) {
-            iq4xs_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, acc, lane, g, tig);
-        } else if constexpr (KIND == kQ3K) {
-            q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, acc, lane, g, tig);
-        } else if constexpr (KIND == kQ2K) {
-            q2k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, u.act.sxs16, acc, lane, g, tig);
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            if (chunk + 1 < chunks) {
+                issue_stage_act_1s_async<BN>(xq_tile, chunk + 1, tid, P * 64, nb32, T_cur,
+                                             u.act.sxq[dbuf ^ 1], u.act.sdx[dbuf ^ 1]);
+            }
+            if constexpr (KIND == kR4) {
+                r4_tiled_chunk_mma<MODE, NTILES>(w_tile[chunk], u.act.sxq[dbuf], u.act.sdx[dbuf], acc, lane, g, tig);
+            } else if constexpr (KIND == kIQ4XS) {
+                iq4xs_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[dbuf], u.act.sdx[dbuf], acc, lane, g, tig);
+            } else if constexpr (KIND == kQ3K) {
+                q3k_tiled_chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[dbuf], u.act.sdx[dbuf], acc, lane, g, tig);
+            }
+            if (chunk + 1 < chunks) {
+                cp_async_wait_all();
+                __syncthreads();
+                dbuf ^= 1;
+            }
         }
-        __syncthreads();
     }
+    __syncthreads();
 
-    const int lr0 = half16 * 16 + g, lr1 = lr0 + 8;
+    const int lr0 = tile_local * 16 + g, lr1 = lr0 + 8;
 #pragma unroll
     for (int nt = 0; nt < NTILES; ++nt) {
         const int t0 = nt * 8 + 2 * tig;
@@ -2105,12 +2241,16 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
     }
     __syncthreads();
 
+    constexpr int QB = P / 2;
+    const int qcol = warp % QB;
+    const int rowgrp = warp / QB;
     const int nb_out = n_out >> 5;
-    for (int tk = warp; tk < T_cur; tk += 4) {
-        const float gv = u.gu[0][tk][lane];
-        const float uv = u.gu[1][tk][lane];
+    const int blk_out = static_cast<int>(blockIdx.x) * QB + qcol;
+    for (int tk = rowgrp; tk < T_cur; tk += 4) {
+        const float gv = u.gu[0][tk][qcol * 32 + lane];
+        const float uv = u.gu[1][tk][qcol * 32 + lane];
         const float v = (gv / (1.0f + expf(-gv))) * uv;
-        q81_write_warp_t86(v, lane, y_q8 + static_cast<size_t>(t_base + tk) * nb_out + blockIdx.x);
+        q81_write_warp_t86(v, lane, y_q8 + static_cast<size_t>(t_base + tk) * nb_out + blk_out);
     }
 #else
     (void)wg; (void)wu; (void)xq; (void)y_q8; (void)n_in; (void)n_out; (void)T;
@@ -2502,8 +2642,8 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_r4_tiled_hetero_pair_in
 
     __shared__ union {
         struct {
-            alignas(16) int8_t sxq[NW_K][BN][272];
-            alignas(16) __half sdx[NW_K][8][BN];
+            alignas(16) int8_t sxq[2][NW_K][BN][272];
+            alignas(16) __half sdx[2][NW_K][8][BN];
         } act;
         float red[NTILE_M][NW_K][BN][17];
     } u;
@@ -2513,17 +2653,21 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_r4_tiled_hetero_pair_in
     const int grp_tid = wm * 32 + lane;
     constexpr int GRP_T = NTILE_M * 32;
 
+    int dbuf = 0;
     for (int chunk_base = 0; chunk_base < chunks; chunk_base += NW_K) {
         const int chunk = chunk_base + wk;
         if (chunk < chunks) {
-            stage_act_1s<BN, false>(xq_tile, chunk, grp_tid, GRP_T, nb32, T_cur, u.act.sxq[wk], u.act.sdx[wk]);
+            stage_act_1s<BN, false>(xq_tile, chunk, grp_tid, GRP_T, nb32, T_cur,
+                                    u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk]);
         }
         __syncthreads();
         if (tile_ok && chunk < chunks) {
-            r4_tiled_chunk_mma_dyn<NTILES>(tile_mode, w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], acc, lane, g, tig);
+            r4_tiled_chunk_mma_dyn<NTILES>(tile_mode, w_tile[chunk],
+                                           u.act.sxq[dbuf][wk], u.act.sdx[dbuf][wk], acc, lane, g, tig);
         }
-        __syncthreads();
+        dbuf ^= 1;
     }
+    __syncthreads();
 
     if (tile_ok) {
 #pragma unroll
@@ -2560,8 +2704,9 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_r4_tiled_hetero_pair_in
 }
 
 // Heterogeneous R4Tiled Fused FFN Gate+Up+SwiGLU -> Q8_1 (supports any two R4 modes mode_g, mode_u)
-template <int NTILES>
-__global__ void __launch_bounds__(128) k_r4_tiled_ffn_gu_hetero_q8_1(
+// P tiles (16 output cols each) per block; block has 2*P warps (P gate + P up).
+template <int NTILES, int P>
+__global__ void __launch_bounds__(P * 64, (P == 2 && NTILES == 2) ? 9 : 1) k_r4_tiled_ffn_gu_hetero_q8_1(
     int mode_g, const R4TiledChunk* __restrict__ wg,
     int mode_u, const R4TiledChunk* __restrict__ wu,
     const Q81Block* __restrict__ xq,
@@ -2575,34 +2720,44 @@ __global__ void __launch_bounds__(128) k_r4_tiled_ffn_gu_hetero_q8_1(
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
-    const int tile_pair = static_cast<int>(blockIdx.x) * 2;
-    const int half_id = warp >> 1;
+    const int tile_base = static_cast<int>(blockIdx.x) * P;
+    const int tile_local = warp >> 1;
     const bool is_up = ((warp & 1) != 0);
-    const int tile = tile_pair + half_id;
+    const int tile = tile_base + tile_local;
     const int chunks = n_in >> 8, nb32 = n_in >> 5;
     const int nb32_out = n_out >> 5;
     const Q81Block* const xq_tile = xq + static_cast<size_t>(t_base) * nb32;
 
-    __shared__ alignas(16) int8_t sxq[BN][272];
-    __shared__ alignas(16) __half sdx[8][BN];
-    __shared__ alignas(16) float  s_out[BN][32];
+    __shared__ alignas(16) int8_t sxq[2][BN][272];
+    __shared__ alignas(16) __half sdx[2][8][BN];
+    __shared__ alignas(16) float  s_out[BN][P * 16];
 
     float acc[NTILES][4] = {};
     const R4TiledChunk* w_tile = (is_up ? wu : wg) + static_cast<size_t>(tile) * chunks;
     const int my_mode = is_up ? mode_u : mode_g;
 
+    int dbuf = 0;
+    issue_stage_act_1s_async<BN>(xq_tile, 0, tid, P * 64, nb32, T_cur, sxq[0], sdx[0]);
+    cp_async_wait_all();
+    __syncthreads();
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        stage_act_1s<BN, false>(xq_tile, chunk, tid, 128, nb32, T_cur, sxq, sdx);
-        __syncthreads();
-        r4_tiled_chunk_mma_dyn<NTILES>(my_mode, w_tile[chunk], sxq, sdx, acc, lane, g, tig);
-        __syncthreads();
+        if (chunk + 1 < chunks) {
+            issue_stage_act_1s_async<BN>(xq_tile, chunk + 1, tid, P * 64, nb32, T_cur,
+                                         sxq[dbuf ^ 1], sdx[dbuf ^ 1]);
+        }
+        r4_tiled_chunk_mma_dyn<NTILES>(my_mode, w_tile[chunk], sxq[dbuf], sdx[dbuf], acc, lane, g, tig);
+        if (chunk + 1 < chunks) {
+            cp_async_wait_all();
+            __syncthreads();
+            dbuf ^= 1;
+        }
     }
 
     if (!is_up) {
 #pragma unroll
         for (int nt = 0; nt < NTILES; ++nt) {
             const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
-            const int r0 = half_id * 16 + g, r1 = r0 + 8;
+            const int r0 = tile_local * 16 + g, r1 = r0 + 8;
             if (t0 < T_cur) { s_out[t0][r0] = acc[nt][0]; s_out[t0][r1] = acc[nt][2]; }
             if (t1 < T_cur) { s_out[t1][r0] = acc[nt][1]; s_out[t1][r1] = acc[nt][3]; }
         }
@@ -2613,7 +2768,7 @@ __global__ void __launch_bounds__(128) k_r4_tiled_ffn_gu_hetero_q8_1(
 #pragma unroll
         for (int nt = 0; nt < NTILES; ++nt) {
             const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
-            const int r0 = half_id * 16 + g, r1 = r0 + 8;
+            const int r0 = tile_local * 16 + g, r1 = r0 + 8;
             if (t0 < T_cur) {
                 const float g0 = s_out[t0][r0]; s_out[t0][r0] = (g0 / (1.0f + __expf(-g0))) * acc[nt][0];
                 const float g1 = s_out[t0][r1]; s_out[t0][r1] = (g1 / (1.0f + __expf(-g1))) * acc[nt][2];
@@ -2626,9 +2781,12 @@ __global__ void __launch_bounds__(128) k_r4_tiled_ffn_gu_hetero_q8_1(
     }
     __syncthreads();
 
-    const int blk_out = static_cast<int>(blockIdx.x);
-    for (int tk = warp; tk < T_cur; tk += 4) {
-        const float v = s_out[tk][lane];
+    constexpr int QB = P / 2;
+    const int qcol = warp % QB;
+    const int rowgrp = warp / QB;
+    const int blk_out = static_cast<int>(blockIdx.x) * QB + qcol;
+    for (int tk = rowgrp; tk < T_cur; tk += 4) {
+        const float v = s_out[tk][qcol * 32 + lane];
         float amax = fabsf(v);
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
@@ -2772,8 +2930,13 @@ inline bool launch_q4k_tiled_tc(
     const unsigned gx64 = static_cast<unsigned>((N + 63) / 64);
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
 
-    // 1. Medium-N, Large-K (ffn_dn: N=6656, K=19968): 4-warp Split-K sk=5 (752 GB/s!)
+    // 1. Medium-N, Large-K (e.g. ingest df_fc K=33280 N=6656 T=4..16): zero-scratch intra 4x2.
     const int chunks = K >> 8;
+    if (chunks >= 64 && N <= 8192 && (N & 15) == 0 && T >= 4 && T <= 16) {
+        detail::k_q4k_tiled_multi_intra_sk<4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(
+            wt, Y, N, nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr, nullptr, 0, xq, K, T);
+        return cudaGetLastError() == cudaSuccess;
+    }
     if (N <= 8192 && chunks >= 48 && part_buf != nullptr && (N & 3) == 0) {
         int sk = 5;
         while (sk > 1 && part_floats < static_cast<size_t>(sk) * static_cast<size_t>(T) * static_cast<size_t>(N)) --sk;
@@ -2791,7 +2954,7 @@ inline bool launch_q4k_tiled_tc(
     // 2. Small/Medium-N (wo, drafter projs, N <= 10240): Intra-CTA K-split (0 partial buf, 0 reduce launch!)
     //    For N <= 8192 & chunks >= 8 (e.g. wo 6656x4096): M2,K4 (208 CTAs) eliminates 104-CTA wave cliff (517 vs 473 GB/s).
     if (N <= 10240 && chunks >= 2) {
-        if (N <= 8192 && chunks >= 8) {
+        if (N <= 8192 && chunks >= 8 && !(tune_q4k_m4k2_enabled() && N >= 4096)) {
             const unsigned gx32 = static_cast<unsigned>((N + 31) / 32);
             if (T <= 8) {
                 detail::k_q4k_tiled_multi_intra_sk<2, 4, 1><<<dim3(gx32, 1), 256, 0, s>>>(
@@ -2818,6 +2981,18 @@ inline bool launch_q4k_tiled_tc(
         detail::k_q4k_tiled_tc<4, 2, false><<<dim3(gx64, gy16), 128, 0, s>>>(wt, xq, Y, K, N, T, 1);
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+inline bool launch_q4k_tiled_tc_subrange(
+    const void* W, const void* X_q8_1, float* Y_tmp,
+    int K, int Nsub, int col_off,
+    float* part_buf, size_t part_floats, int T, cudaStream_t s) {
+    if (!W || !X_q8_1 || !Y_tmp || K <= 0 || Nsub <= 0 || col_off < 0 || (col_off & 15) != 0) return false;
+    if ((K & 255) != 0 || (Nsub & 15) != 0) return false;
+    const int chunks = K >> 8;
+    const auto* base = static_cast<const Q4KTiledChunk*>(W);
+    const auto* sub = base + static_cast<size_t>(col_off >> 4) * static_cast<size_t>(chunks);
+    return launch_q4k_tiled_tc(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
 }
 
 inline bool launch_q4k_tiled_multi_tc(
@@ -2857,10 +3032,14 @@ inline bool launch_q4k_tiled_ffn_gu_tc(
     auto* yq = static_cast<detail::Q81Block*>(Y_q8_1);
     const unsigned gx32 = static_cast<unsigned>(N >> 5);
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
+    const bool use_p4 = tune_p4_enabled() && (T <= 16) && ((N & 63) == 0) && ((N >> 6) <= 224);
     if (T <= 8) {
-        detail::k_q4k_tiled_ffn_gu_q8_1<1><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        if (use_p4) detail::k_q4k_tiled_ffn_gu_q8_1<1, 4><<<dim3(N >> 6, 1), 256, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        else        detail::k_q4k_tiled_ffn_gu_q8_1<1, 2><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+    } else if (use_p4) {
+        detail::k_q4k_tiled_ffn_gu_q8_1<2, 4><<<dim3(N >> 6, 1), 256, 0, s>>>(wg, wu, xq, yq, K, N, T);
     } else {
-        detail::k_q4k_tiled_ffn_gu_q8_1<2><<<dim3(gx32, gy16), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        detail::k_q4k_tiled_ffn_gu_q8_1<2, 2><<<dim3(gx32, gy16), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -2948,7 +3127,21 @@ inline bool launch_gen_tiled_tc_impl(
     const int chunks = K >> 8;
 
     if (N <= 8192 && chunks >= 12 && part_buf != nullptr && (N & 3) == 0) {
-        int sk = (chunks >= 48) ? 5 : ((N <= 5120) ? 4 : 3);
+        int sk = tune_sk_enabled() ? ((chunks >= 48) ? 5 : ((N >= 4992) ? 2 : 4))
+                                   : ((chunks >= 48) ? 5 : ((N <= 5120) ? 4 : 3));
+        if (tune_sk_enabled() && N <= 1024 && chunks >= 8) {
+            const int gx = (N + 63) >> 6;
+            int want = (28 + gx - 1) / gx;
+            if (want < 4) want = 4;
+            if (want > 16) want = 16;
+            if (want > sk) sk = want;
+        }
+        if (tune_sk_enabled()) {
+            const int gx = (N + 63) >> 6;
+            const int cap = (448 / (gx > 0 ? gx : 1));
+            if (sk > cap) sk = (cap > 1 ? cap : 1);
+            if (sk > chunks) sk = chunks;
+        }
         while (sk > 1 && part_floats < static_cast<size_t>(sk) * static_cast<size_t>(T) * static_cast<size_t>(N)) --sk;
         if (sk > 1) {
             if (T <= 8) {
@@ -3034,14 +3227,17 @@ inline bool launch_gen_tiled_ffn_gu_impl(
     auto* yq = static_cast<detail::Q81Block*>(Y_q8_1);
     const unsigned gx32 = static_cast<unsigned>(N >> 5);
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
+    const bool use_p4 = tune_p4_enabled() && (T <= 16) && ((N & 63) == 0) && ((N >> 6) <= 224);
     if (T <= 8) {
-        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 1><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        if (use_p4) detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 1, 4><<<dim3(N >> 6, 1), 256, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        else        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 1, 2><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
     } else if (T <= 16) {
-        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 2><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        if (use_p4) detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 2, 4><<<dim3(N >> 6, 1), 256, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        else        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 2, 2><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
     } else if (T <= 32) {
-        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 4><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 4, 2><<<dim3(gx32, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
     } else {
-        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 2><<<dim3(gx32, gy16), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+        detail::k_gen_tiled_ffn_gu_q8_1<KIND, MODE, ChunkT, 2, 2><<<dim3(gx32, gy16), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -3099,6 +3295,44 @@ inline bool launch_r4_tiled_tc(
     }
 }
 
+inline bool launch_r4_tiled_tc_subrange(
+    int mode, const void* W, const void* X_q8_1, float* Y_tmp,
+    int K, int Nsub, int col_off,
+    float* part_buf, size_t part_floats, int T, cudaStream_t s) {
+    if (!W || !X_q8_1 || !Y_tmp || K <= 0 || Nsub <= 0 || col_off < 0 || (col_off & 15) != 0) return false;
+    if ((K & 255) != 0 || (Nsub & 15) != 0) return false;
+    const int chunks = K >> 8;
+    const auto* base = static_cast<const R4TiledChunk*>(W);
+    const auto* sub = base + static_cast<size_t>(col_off >> 4) * static_cast<size_t>(chunks);
+    switch (mode) {
+    case r4::R4_IQ3S_32:   return launch_gen_tiled_tc_impl<kR4, r4::R4_IQ3S_32,   R4TiledChunk>(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
+    case r4::R4_IQ3XXS_32: return launch_gen_tiled_tc_impl<kR4, r4::R4_IQ3XXS_32, R4TiledChunk>(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
+    case r4::R4_IQ2_32:    return launch_gen_tiled_tc_impl<kR4, r4::R4_IQ2_32,    R4TiledChunk>(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
+    case r4::R4_IQ1_32:    return launch_gen_tiled_tc_impl<kR4, r4::R4_IQ1_32,    R4TiledChunk>(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
+    case r4::R4_IQ2_16:    return launch_gen_tiled_tc_impl<kR4, r4::R4_IQ2_16,    R4TiledChunk>(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
+    case r4::R4_IQ1_16:    return launch_gen_tiled_tc_impl<kR4, r4::R4_IQ1_16,    R4TiledChunk>(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
+    default:               return false;
+    }
+}
+
+inline bool launch_tiled_tc_subrange(
+    int kind, const void* W, const void* X_q8_1, float* Y_tmp,
+    int K, int Nsub, int col_off,
+    float* part_buf, size_t part_floats, int T, cudaStream_t s) {
+    if (!W || !X_q8_1 || !Y_tmp || K <= 0 || Nsub <= 0 || col_off < 0 || (col_off & 15) != 0) return false;
+    if ((K & 255) != 0 || (Nsub & 15) != 0) return false;
+    const int chunks = K >> 8;
+    switch (kind) {
+    case kIQ4XS: {
+        const auto* base = static_cast<const IQ4XSTiledChunk*>(W);
+        const auto* sub = base + static_cast<size_t>(col_off >> 4) * static_cast<size_t>(chunks);
+        return launch_gen_tiled_tc_impl<kIQ4XS, 0, IQ4XSTiledChunk>(sub, X_q8_1, Y_tmp, part_buf, part_floats, K, Nsub, T, s);
+    }
+    default:
+        return false;
+    }
+}
+
 template <int KIND, int MODE, typename ChunkT>
 inline bool launch_gen_tiled_pair_impl(
     const void* W0, float* Y0, int n0,
@@ -3112,10 +3346,19 @@ inline bool launch_gen_tiled_pair_impl(
     const auto* xq = static_cast<const detail::Q81Block*>(X_q8_1);
     const unsigned gx64 = static_cast<unsigned>((n_tot + 63) / 64);
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
+    const unsigned gx32 = static_cast<unsigned>((n_tot + 31) / 32);
     if (T <= 8) {
-        detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 1><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+        if (tune_pair2_enabled() && n_tot <= 8960) {
+            detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 2, 2, 1><<<dim3(gx32, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+        } else {
+            detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 1><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+        }
     } else if (T <= 16) {
-        detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+        if (tune_pair2_enabled() && n_tot <= 4480) {
+            detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 2, 2, 2><<<dim3(gx32, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+        } else {
+            detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
+        }
     } else if (T <= 32) {
         detail::k_gen_tiled_intra_sk<KIND, MODE, ChunkT, 4, 2, 4><<<dim3(gx64, 1), 256, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T);
     } else {
@@ -3148,6 +3391,48 @@ inline bool launch_r4_tiled_pair_tc(
     case r4::R4_IQ1_16:    return launch_gen_tiled_pair_impl<kR4, r4::R4_IQ1_16,    R4TiledChunk>(W0, Y0, n0, W1, Y1, n1, X_q8_1, K, T, s);
     default:               return false;
     }
+}
+
+// Small-output heterogeneous/homogeneous R4 pair projection (e.g., TP wk+wv N=128+128):
+// one 16-row tile per 128-thread block, 4 K-warps intra-CTA merge, grid = n_tot/16 blocks.
+inline bool launch_r4_tiled_pair_small_tc(
+    int mode0, const void* W0, float* Y0, int n0,
+    int mode1, const void* W1, float* Y1, int n1,
+    const void* X_q8_1, int K, int T, cudaStream_t s) {
+    const int n_tot = n0 + n1;
+    if (!W0 || !Y0 || !W1 || !Y1 || !X_q8_1 || K <= 0 || n_tot <= 0 || T <= 0 || T > 16) return false;
+    if ((K & 255) != 0 || (n0 & 15) != 0 || (n1 & 15) != 0) return false;
+    if (mode0 < 0 || mode0 > r4::R4_IQ1_16 || mode1 < 0 || mode1 > r4::R4_IQ1_16) return false;
+    const auto* p0 = static_cast<const R4TiledChunk*>(W0);
+    const auto* p1 = static_cast<const R4TiledChunk*>(W1);
+    const auto* xq = static_cast<const detail::Q81Block*>(X_q8_1);
+    const unsigned gx16 = static_cast<unsigned>((n_tot + 15) / 16);
+    if (mode0 != mode1) {
+        switch (mode0) {
+        case r4::R4_IQ3S_32: case r4::R4_IQ3XXS_32: case r4::R4_IQ2_32:
+        case r4::R4_IQ1_32: case r4::R4_IQ2_16: case r4::R4_IQ1_16: break;
+        default: return false;
+        }
+        detail::k_r4_tiled_hetero_pair_intra_sk<1, 4, 2><<<dim3(gx16, 1), 128, 0, s>>>(
+            mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+    } else {
+        switch (mode0) {
+        case r4::R4_IQ3S_32:
+            detail::k_gen_tiled_intra_sk<kR4, r4::R4_IQ3S_32, R4TiledChunk, 1, 4, 2><<<dim3(gx16, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T); break;
+        case r4::R4_IQ3XXS_32:
+            detail::k_gen_tiled_intra_sk<kR4, r4::R4_IQ3XXS_32, R4TiledChunk, 1, 4, 2><<<dim3(gx16, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T); break;
+        case r4::R4_IQ2_32:
+            detail::k_gen_tiled_intra_sk<kR4, r4::R4_IQ2_32, R4TiledChunk, 1, 4, 2><<<dim3(gx16, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T); break;
+        case r4::R4_IQ1_32:
+            detail::k_gen_tiled_intra_sk<kR4, r4::R4_IQ1_32, R4TiledChunk, 1, 4, 2><<<dim3(gx16, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T); break;
+        case r4::R4_IQ2_16:
+            detail::k_gen_tiled_intra_sk<kR4, r4::R4_IQ2_16, R4TiledChunk, 1, 4, 2><<<dim3(gx16, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T); break;
+        case r4::R4_IQ1_16:
+            detail::k_gen_tiled_intra_sk<kR4, r4::R4_IQ1_16, R4TiledChunk, 1, 4, 2><<<dim3(gx16, 1), 128, 0, s>>>(p0, Y0, n0, p1, Y1, n1, xq, K, T); break;
+        default: return false;
+        }
+    }
+    return cudaGetLastError() == cudaSuccess;
 }
 
 inline bool launch_r4_tiled_ffn_gu_tc(
@@ -3266,12 +3551,23 @@ inline bool launch_r4_tiled_hetero_pair_tc(
     const auto* xq = static_cast<const detail::Q81Block*>(X_q8_1);
     const unsigned gx64 = static_cast<unsigned>((n_tot + 63) / 64);
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
+    const unsigned gx32 = static_cast<unsigned>((n_tot + 31) / 32);
     if (T <= 8) {
-        detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 1><<<dim3(gx64, 1), 256, 0, s>>>(
-            mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+        if (tune_pair2_enabled() && n_tot <= 8960) {
+            detail::k_r4_tiled_hetero_pair_intra_sk<2, 2, 1><<<dim3(gx32, 1), 128, 0, s>>>(
+                mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+        } else {
+            detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 1><<<dim3(gx64, 1), 256, 0, s>>>(
+                mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+        }
     } else if (T <= 16) {
-        detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(
-            mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+        if (tune_pair2_enabled() && n_tot <= 4480) {
+            detail::k_r4_tiled_hetero_pair_intra_sk<2, 2, 2><<<dim3(gx32, 1), 128, 0, s>>>(
+                mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+        } else {
+            detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 2><<<dim3(gx64, 1), 256, 0, s>>>(
+                mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
+        }
     } else if (T <= 32) {
         detail::k_r4_tiled_hetero_pair_intra_sk<4, 2, 4><<<dim3(gx64, 1), 256, 0, s>>>(
             mode0, p0, Y0, n0, mode1, p1, Y1, n1, xq, K, T);
@@ -3295,14 +3591,17 @@ inline bool launch_r4_tiled_ffn_gu_hetero_tc(
     auto* yq = static_cast<detail::Q81Block*>(Y_q8_1);
     const unsigned gx32 = static_cast<unsigned>(N >> 5);
     const unsigned gy16 = static_cast<unsigned>((T + 15) / 16);
+    const bool use_p4 = tune_p4_enabled() && (T <= 16) && ((N & 63) == 0) && ((N >> 6) <= 224);
     if (T <= 8) {
-        detail::k_r4_tiled_ffn_gu_hetero_q8_1<1><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+        if (use_p4) detail::k_r4_tiled_ffn_gu_hetero_q8_1<1, 4><<<dim3(N >> 6, 1), 256, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+        else        detail::k_r4_tiled_ffn_gu_hetero_q8_1<1, 2><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
     } else if (T <= 16) {
-        detail::k_r4_tiled_ffn_gu_hetero_q8_1<2><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+        if (use_p4) detail::k_r4_tiled_ffn_gu_hetero_q8_1<2, 4><<<dim3(N >> 6, 1), 256, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+        else        detail::k_r4_tiled_ffn_gu_hetero_q8_1<2, 2><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
     } else if (T <= 32) {
-        detail::k_r4_tiled_ffn_gu_hetero_q8_1<4><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+        detail::k_r4_tiled_ffn_gu_hetero_q8_1<4, 2><<<dim3(gx32, 1), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
     } else {
-        detail::k_r4_tiled_ffn_gu_hetero_q8_1<2><<<dim3(gx32, gy16), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
+        detail::k_r4_tiled_ffn_gu_hetero_q8_1<2, 2><<<dim3(gx32, gy16), 128, 0, s>>>(mode_g, pg, mode_u, pu, xq, yq, K, N, T);
     }
     return cudaGetLastError() == cudaSuccess;
 }
