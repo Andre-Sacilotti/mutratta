@@ -9734,17 +9734,48 @@ struct GlimmerEngine::Impl {
                 static const bool no_flash_prefill =
                     std::getenv("GLIMMER_NO_FLASH_PREFILL") != nullptr &&
                     std::atoi(std::getenv("GLIMMER_NO_FLASH_PREFILL")) != 0;
+                const int score_pages_ctx = [&]() {
+                    int sp = (paged_ctx_hint >> 6) + 2;
+                    if (sp > max_pages_per_slot) sp = max_pages_per_slot;
+                    return std::max(1, sp);
+                }();
                 if (!no_flash_prefill && !is_batched_decode && B > 16 && n_head_l == 16 * n_kv_l &&
                     fatc::available(w.sm_major, w.sm_minor) &&
-                    fatc::supports_kv_fmt(static_cast<int>(lfmt)) &&
-                    fatc::launch_flash_prefill_paged_gqa16_tc(
-                        static_cast<int>(lfmt), w.q, ck, cv, w.attn_out, spos_dev(r),
-                        B, n_head_l, n_kv_l, cfg.head_dim, sw_win, swa_cap, attn_scale,
-                        w.sm_major, w.stream, w.d_page_tables, max_pages_per_slot, paged_prefill_slot)) {
-                    const int gate_n = B * n_head_l * cfg.head_dim;
-                    kernels::k_attn_gate<<<(gate_n + 255) / 256, 256, 0, w.stream>>>(
-                        w.attn_out, w.attn_gate, gate_n);
-                    paged_tc_ok = true;
+                    fatc::supports_kv_fmt(static_cast<int>(lfmt))) {
+                    const bool sparse_prefill_layer =
+                        sparse_ready && !is_local && n_kv_l == 1 &&
+                        lfmt == kernels::KvCacheFmt::Q4_1 &&
+                        paged_ctx_hint > sparse_min_tokens &&
+                        ((paged_ctx_hint >> 6) + 1) > sparse_total_pages &&
+                        w.sparse_page_bounds != nullptr;
+                    bool prefill_launched = false;
+                    if (sparse_prefill_layer) {
+                        const uint32_t* bl = w.sparse_page_bounds +
+                            static_cast<size_t>(g_idx) * static_cast<size_t>(total_phys_pages) * 128u;
+                        fatc::launch_sparse_select_layer(
+                            w.q, n_head_l, sids_dev(r), spos_dev(r), B,
+                            w.d_page_tables, bl, w.sparse_scores, w.sparse_pages, w.sparse_counts,
+                            max_pages_per_slot, score_pages_ctx, sparse_total_pages, sparse_sink_pages,
+                            sparse_recent_tokens, sparse_alpha, sparse_normalize,
+                            1, w.stream, paged_prefill_slot, B - 1,
+                            0, paged_ctx_hint - B, paged_ctx_hint - 1);
+                        prefill_launched = fatc::launch_flash_prefill_paged_sparse_gqa16_tc(
+                            static_cast<int>(lfmt), w.q, ck, cv, w.attn_out, spos_dev(r),
+                            B, n_head_l, n_kv_l, cfg.head_dim, attn_scale, w.sm_major, w.stream,
+                            w.d_page_tables, max_pages_per_slot, paged_prefill_slot,
+                            w.sparse_pages, w.sparse_counts, max_pages_per_slot);
+                    } else {
+                        prefill_launched = fatc::launch_flash_prefill_paged_gqa16_tc(
+                            static_cast<int>(lfmt), w.q, ck, cv, w.attn_out, spos_dev(r),
+                            B, n_head_l, n_kv_l, cfg.head_dim, sw_win, swa_cap, attn_scale,
+                            w.sm_major, w.stream, w.d_page_tables, max_pages_per_slot, paged_prefill_slot);
+                    }
+                    if (prefill_launched) {
+                        const int gate_n = B * n_head_l * cfg.head_dim;
+                        kernels::k_attn_gate<<<(gate_n + 255) / 256, 256, 0, w.stream>>>(
+                            w.attn_out, w.attn_gate, gate_n);
+                        paged_tc_ok = true;
+                    }
                 }
                 {
                     const size_t part_ml_cap = static_cast<size_t>(kMaxDraft) * static_cast<size_t>(n_head_l) *

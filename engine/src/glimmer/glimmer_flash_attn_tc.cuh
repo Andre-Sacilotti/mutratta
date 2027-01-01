@@ -236,7 +236,7 @@ __device__ __forceinline__ void decode_kv_piece16_to_h16(
 //    - BN = 64 (48 KiB SMEM, FP32 outer tile accum ACC32=true) for Global NoPE layers.
 //    - Direct cp.async.cg for Fp16 KV; streaming 16-elem dequant for Q8_0 / Q4_1 / NvFp4 KV.
 // ============================================================================
-template <int KV_FMT, int BN, bool PAGED = false>
+template <int KV_FMT, int BN, bool PAGED = false, bool SPARSE_PAGES = false>
 __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16_tc(
     const float* __restrict__ q_in,
     const void* __restrict__ cache_k,
@@ -246,7 +246,9 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
     int T, int n_head, int n_kv, int sw_win, int kv_cap, float scale,
     int hm_cap = 0,
     const int* __restrict__ d_page_tables = nullptr, int max_pages_per_slot = 0,
-    int paged_slot = 0, int paged_swa_cap = 0) {
+    int paged_slot = 0, int paged_swa_cap = 0,
+    const int* __restrict__ d_sel_pages = nullptr, const int* __restrict__ d_sel_counts = nullptr,
+    int sel_stride_pages = 0) {
 #if GLIMMER_FATC_SM80
     constexpr int BM = 64;
     constexpr int D = kHeadDim;
@@ -321,6 +323,22 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
     const bool is_swa = (sw_win > 0);
     const int k_beg = is_swa ? max(0, pos0 + q_base - sw_win + 1) : 0;
     const int k_end = pos0 + q_end;
+    const int sparse_cnt = (SPARSE_PAGES && d_sel_counts && d_sel_pages)
+                               ? __ldg(d_sel_counts + paged_slot) : 0;
+    const int dense_ntiles = (k_end > k_beg) ? ((k_end - k_beg + BN - 1) / BN) : 0;
+    const int ntiles = SPARSE_PAGES ? sparse_cnt : dense_ntiles;
+    auto tile_kt = [&](int ii) -> int {
+        if constexpr (SPARSE_PAGES) {
+            return __ldg(d_sel_pages + static_cast<size_t>(paged_slot) *
+                         static_cast<size_t>(sel_stride_pages) + ii) * 64;
+        } else {
+            return k_beg + ii * BN;
+        }
+    };
+    auto tile_nk = [&](int ii) -> int {
+        if constexpr (SPARSE_PAGES) return BN;
+        else return min(BN, k_end - tile_kt(ii));
+    };
 
     const int ld_r0 = tid >> 4; // 0..7
     const int ld_c8 = tid & 15; // 0..15
@@ -381,10 +399,11 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
     const uint8_t* ck_u8 = static_cast<const uint8_t*>(cache_k);
     const uint8_t* cv_u8 = static_cast<const uint8_t*>(cache_v);
 
-    if (k_beg < k_end) {
-        const int n_k0 = min(BN, k_end - k_beg);
-        if constexpr (KV_FMT == kKvFp16) load_kv_fp16_async(s_k, ck_h, k_beg, n_k0);
-        else                             load_kv_quant(s_k, ck_u8, k_beg, n_k0);
+    if (ntiles > 0) {
+        const int kt0 = tile_kt(0);
+        const int n_k0 = tile_nk(0);
+        if constexpr (KV_FMT == kKvFp16) load_kv_fp16_async(s_k, ck_h, kt0, n_k0);
+        else                             load_kv_quant(s_k, ck_u8, kt0, n_k0);
     }
 
     const int q_ld_r = warp * 16 + (lane & 15);
@@ -394,8 +413,9 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
     const int v_ld_r_in = lane & 15;
     const int v_ld_c_in = (lane >> 4) & 1;
 
-    for (int kt = k_beg; kt < k_end; kt += BN) {
-        const int n_k = min(BN, k_end - kt);
+    for (int ii = 0; ii < ntiles; ++ii) {
+        const int kt = tile_kt(ii);
+        const int n_k = tile_nk(ii);
         if constexpr (KV_FMT == kKvFp16) cp_wait0();
         __syncthreads();
 
@@ -567,10 +587,11 @@ __global__ void __launch_bounds__(128, (BN == 64 ? 2 : 3)) k_flash_prefill_gqa16
         else                             load_kv_quant(s_v, cv_u8, kt, n_k);
         __syncthreads();
 
-        if (kt + BN < k_end) {
-            const int n_kn = min(BN, k_end - (kt + BN));
-            if constexpr (KV_FMT == kKvFp16) load_kv_fp16_async(s_k, ck_h, kt + BN, n_kn);
-            else                             load_kv_quant(s_k, ck_u8, kt + BN, n_kn);
+        if (ii + 1 < ntiles) {
+            const int ktn = tile_kt(ii + 1);
+            const int n_kn = tile_nk(ii + 1);
+            if constexpr (KV_FMT == kKvFp16) load_kv_fp16_async(s_k, ck_h, ktn, n_kn);
+            else                             load_kv_quant(s_k, ck_u8, ktn, n_kn);
         }
 
         // O += P[16, BN] @ V[BN, 128] via ldmatrix.x4.trans + 419-TFLOPS FP16-accum TC.
@@ -2424,6 +2445,38 @@ inline bool launch_flash_prefill_paged_gqa16_tc(
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Sparse paged prefill variant: global layers attend selected 64-token pages (BN=64, one page per tile).
+inline bool launch_flash_prefill_paged_sparse_gqa16_tc(
+    int kv_fmt,
+    const float* q, const void* cache_k, const void* cache_v, float* out,
+    const int* d_pos, int T, int n_head, int n_kv, int head_dim,
+    float scale, int sm_major, cudaStream_t stream,
+    const int* d_page_tables, int max_pages_per_slot, int paged_slot,
+    const int* d_sel_pages, const int* d_sel_counts, int sel_stride_pages) {
+    if (sm_major < 8 || !q || !cache_k || !cache_v || !out || !d_pos || !d_page_tables ||
+        !d_sel_pages || !d_sel_counts) return false;
+    if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    if (!supports_kv_fmt(kv_fmt)) return false;
+    if ((reinterpret_cast<uintptr_t>(q) & 15u) != 0u || (reinterpret_cast<uintptr_t>(out) & 7u) != 0u) return false;
+    if (kv_fmt == kKvFp16 && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u) return false;
+    if (kv_fmt == kKvQ8_0 && ((detail::kv8_stride(n_kv) & 15) != 0 || ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 15u) != 0u)) return false;
+    if (kv_fmt == kKvQ4_1 && ((reinterpret_cast<uintptr_t>(cache_k) | reinterpret_cast<uintptr_t>(cache_v)) & 3u) != 0u) return false;
+    const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>((T + 63) / 64));
+#define GLIMMER_FATC_PREFILL_SPARSE_LAUNCH(FMT) \
+    detail::k_flash_prefill_gqa16_tc<FMT, 64, true, true><<<grid, 128, 0, stream>>>( \
+        q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, 0, 0, scale, 0, \
+        d_page_tables, max_pages_per_slot, paged_slot, 0, d_sel_pages, d_sel_counts, sel_stride_pages)
+    switch (kv_fmt) {
+        case kKvFp16:  GLIMMER_FATC_PREFILL_SPARSE_LAUNCH(kKvFp16);  break;
+        case kKvQ8_0:  GLIMMER_FATC_PREFILL_SPARSE_LAUNCH(kKvQ8_0);  break;
+        case kKvQ4_1:  GLIMMER_FATC_PREFILL_SPARSE_LAUNCH(kKvQ4_1);  break;
+        case kKvNvFp4: GLIMMER_FATC_PREFILL_SPARSE_LAUNCH(kKvNvFp4); break;
+        default: return false;
+    }
+#undef GLIMMER_FATC_PREFILL_SPARSE_LAUNCH
+    return cudaGetLastError() == cudaSuccess;
+}
+
 inline bool launch_flash_prefill_gqa16_seg(
     const float* q, const __half* seg_k, const __half* seg_v, float* out, float* st_m, float* st_l,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
@@ -2745,17 +2798,24 @@ __device__ __forceinline__ void sparse_slot_geometry(
     const int* __restrict__ d_slot_ids, const int* __restrict__ d_slot_pos,
     int B, int slot, int total_pages, int sink_pages, int recent_tokens,
     int& b0, int& min_pos, int& max_pos, int& n_avail, int& recent_start,
-    int& dense, int& hist_budget) {
-    b0 = -1;
-    min_pos = 0x7fffffff;
-    max_pos = -1;
-    for (int i = 0; i < B; ++i) {
-        if (__ldg(d_slot_ids + i) == slot) {
-            const int p = __ldg(d_slot_pos + i);
-            if (b0 < 0) b0 = i;
-            if (p >= 0) {
-                min_pos = min(min_pos, p);
-                max_pos = max(max_pos, p);
+    int& dense, int& hist_budget,
+    int fixed_b0 = -1, int fixed_min_pos = 0, int fixed_max_pos = -1) {
+    if (fixed_max_pos >= 0) {
+        b0 = fixed_b0;
+        min_pos = fixed_min_pos;
+        max_pos = fixed_max_pos;
+    } else {
+        b0 = -1;
+        min_pos = 0x7fffffff;
+        max_pos = -1;
+        for (int i = 0; i < B; ++i) {
+            if (__ldg(d_slot_ids + i) == slot) {
+                const int p = __ldg(d_slot_pos + i);
+                if (b0 < 0) b0 = i;
+                if (p >= 0) {
+                    min_pos = min(min_pos, p);
+                    max_pos = max(max_pos, p);
+                }
             }
         }
     }
@@ -2789,14 +2849,15 @@ __global__ void __launch_bounds__(128) k_sparse_score_pages(
     const __half2* __restrict__ bounds,
     uint32_t* __restrict__ scores,
     int stride_pages, int total_pages, int sink_pages, int recent_tokens,
-    float alpha, int normalize) {
-    const int slot = static_cast<int>(blockIdx.y);
+    float alpha, int normalize, int slot_offset, int q_row_override,
+    int fixed_b0, int fixed_min_pos, int fixed_max_pos) {
+    const int slot = slot_offset + static_cast<int>(blockIdx.y);
     const int lp = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     int b0, min_pos, max_pos, n_avail, recent_start, dense, hist_budget;
     sparse_slot_geometry(d_slot_ids, d_slot_pos, B, slot, total_pages, sink_pages,
                          recent_tokens, b0, min_pos, max_pos, n_avail, recent_start,
-                         dense, hist_budget);
+                         dense, hist_budget, fixed_b0, fixed_min_pos, fixed_max_pos);
     if (b0 < 0 || dense || lp < sink_pages || lp >= recent_start) {
         if (tid == 0) scores[static_cast<size_t>(slot) * stride_pages + lp] = 0u;
         return;
@@ -2809,9 +2870,10 @@ __global__ void __launch_bounds__(128) k_sparse_score_pages(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const __half2* bnd = bounds + static_cast<size_t>(phys) * 128u;
+    const int qr = (q_row_override >= 0) ? q_row_override : b0;
     float best = -1e30f;
     for (int h = warp; h < n_head; h += 4) {
-        const float* qp = q + (static_cast<size_t>(b0) * n_head + h) * 128u;
+        const float* qp = q + (static_cast<size_t>(qr) * n_head + h) * 128u;
         float est = 0.0f;
         float mag = 0.0f;
         for (int d = lane; d < 128; d += 32) {
@@ -2854,19 +2916,20 @@ __global__ void __launch_bounds__(256) k_sparse_select_pages(
     int B,
     int32_t* __restrict__ sel_pages,
     int32_t* __restrict__ sel_counts,
-    int stride_pages, int total_pages, int sink_pages, int recent_tokens) {
+    int stride_pages, int total_pages, int sink_pages, int recent_tokens, int slot_offset,
+    int fixed_b0, int fixed_min_pos, int fixed_max_pos) {
     __shared__ uint32_t flags[512]; // 16384 pages max
     __shared__ uint32_t hist[256];
     __shared__ int s_cnt[256];
     __shared__ int s_chosen;
     __shared__ int s_rank;
     __shared__ int s_total;
-    const int slot = static_cast<int>(blockIdx.x);
+    const int slot = slot_offset + static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     int b0, min_pos, max_pos, n_avail, recent_start, dense, hist_budget;
     sparse_slot_geometry(d_slot_ids, d_slot_pos, B, slot, total_pages, sink_pages,
                          recent_tokens, b0, min_pos, max_pos, n_avail, recent_start,
-                         dense, hist_budget);
+                         dense, hist_budget, fixed_b0, fixed_min_pos, fixed_max_pos);
     if (b0 < 0 || n_avail <= 0) {
         if (tid == 0) sel_counts[slot] = 0;
         return;
@@ -3314,7 +3377,9 @@ inline void launch_sparse_select_layer(
     const int* page_table, const uint32_t* bounds_layer_u32,
     uint32_t* scores, int32_t* sel_pages, int32_t* sel_counts,
     int stride_pages, int score_pages, int total_pages, int sink_pages, int recent_tokens,
-    float alpha, int normalize, int n_slots, cudaStream_t stream) {
+    float alpha, int normalize, int n_slots, cudaStream_t stream,
+    int slot_offset = 0, int q_row_override = -1,
+    int fixed_b0 = -1, int fixed_min_pos = 0, int fixed_max_pos = -1) {
     if (!q || !d_slot_ids || !d_slot_pos || !page_table || !bounds_layer_u32 ||
         !scores || !sel_pages || !sel_counts || n_slots <= 0) return;
     if (score_pages < 1) score_pages = 1;
@@ -3323,10 +3388,12 @@ inline void launch_sparse_select_layer(
     detail::k_sparse_score_pages<<<gs, 128, 0, stream>>>(
         q, n_head, d_slot_ids, d_slot_pos, B, page_table,
         reinterpret_cast<const __half2*>(bounds_layer_u32),
-        scores, stride_pages, total_pages, sink_pages, recent_tokens, alpha, normalize);
+        scores, stride_pages, total_pages, sink_pages, recent_tokens, alpha, normalize,
+        slot_offset, q_row_override, fixed_b0, fixed_min_pos, fixed_max_pos);
     detail::k_sparse_select_pages<<<static_cast<unsigned>(n_slots), 256, 0, stream>>>(
         scores, d_slot_ids, d_slot_pos, B, sel_pages, sel_counts,
-        stride_pages, total_pages, sink_pages, recent_tokens);
+        stride_pages, total_pages, sink_pages, recent_tokens, slot_offset,
+        fixed_b0, fixed_min_pos, fixed_max_pos);
 }
 
 inline bool launch_gqa16_paged_sparse_tc_multirow(

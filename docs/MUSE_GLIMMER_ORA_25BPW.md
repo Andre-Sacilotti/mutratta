@@ -78,6 +78,21 @@ Engine additions on top of commit `adbd751c1`:
   `GLIMMER_DRAFT_Q_TOPK`, `GLIMMER_DRAFT_DOT_SCALE`). It is not the default; on 2k unique text M4 reject was
   172-187 tok/s direct (vs 162 ZE) and depends strongly on candidate score calibration.
 
+
+### Sparse prefill (2027-01-01)
+
+Global prefill chunks above `GLIMMER_SPARSE_MIN_TOKENS` now select pages with the same bounds/query selector
+(query = last row of the 256-token chunk) and run the paged FlashAttention-2 prefill kernel over only the selected
+64-token pages (`launch_flash_prefill_paged_sparse_gqa16_tc`, BN=64 = one page per tile). SWA layers stay dense.
+Selection geometry is passed as scalars for prefill (no per-block scan of 256 rows).
+
+| test | dense prefill | sparse prefill | output |
+|---|---:|---:|---|
+| 32k natural M4 temp0 64 tok | 64.14 s | 61.58 s | 64/64 greedy ids identical to dense-prefill baseline |
+| 32k retrieval M4 temp0 16 tok | 62.80 s | 63.34 s | `739184`, 16/16 ids identical; 225.8 tok/s |
+| 128k natural M4 temp0 64 tok | 327.55 s | 270.44 s (-17.4%) | 64/64 greedy ids identical; target 46.4 ms; 270.4 tok/s |
+| 512k natural M4 temp0 64 tok (511,680 prompt) | n/a | 1075.36 s | prefill sparse; **target 52.7 ms, draft 10.7 ms, agg 242.7 tok/s** (60.7/slot, p95 66.7 ms); 3 small shadow evictions (~222 MiB net) on dev0 |
+
 ### Direct engine results (no clock cap, C4, 4 slots)
 
 | prompt / cfg | prefill | target | draft | agg tok/s | notes |
@@ -104,8 +119,10 @@ comparison or 512k cold prefill was run.
 | repeated abstract, long | 63,852 | M8 ZE dense (<65k threshold) | 20.1-21.5 | 83.0 |
 | repeated abstract, long, temp 0 | 63,852 | M8 ZE dense (<65k threshold) | 19.9-24.3 | 90.7 |
 
-**Blocker / not yet met:** the ~240 tok/s aggregate long-context target at 512k is not demonstrated on arbitrary long
-chat prompts. The throughput collapse at ~64k + long chat prompts is acceptance, not sparse attention: target/draft
+**Blocker / not yet met:** direct engine hits **242.7 tok/s aggregate at 512k configured context (511,680 prompt,
+temp 0, 4 slots)** with sparse prefill+decode, but the orchestrator cap-1500 MHz long-chat case is still below target on
+arbitrary long prompts (acceptance-limited, see table above). The ~240 tok/s aggregate target at 512k is not demonstrated
+on arbitrary long chat prompts or under the orchestrator cap. The throughput collapse at ~64k + long chat prompts is acceptance, not sparse attention: target/draft
 step times stay ~47-65 ms and sparse target is flat, but DFlash only attends to its last 2,048-token draft KV window
 while the target attends 24k selected history, so agreement collapses on long prose/chat outputs (e.g., ~2-3 tokens
 committed per speculative round vs ~8 on short prompts). Rejection sampling with DFlash candidate scores did not fix
