@@ -17,28 +17,21 @@ The repo targets one setup:
   global attention from 24,576 tokens
 - Sampling: temperature 1, top_p 0.95, top_k 64, reasoning effort xhigh (the production model card)
 
+## Highlights
+
+- **The changes in MUTRATTA are optimizations to enable 4 concurrent sessions more efficiently on this
+  2-GPU machine**, not a single-session speed rewrite.
+- **Four simultaneous coding/prose sessions: 243.6 tok/s aggregate vs 54.4 tok/s for unmodified default
+  Strata — a 4.48× aggregate gain** (256 tokens per session, temp 1, xhigh).
+- Stock Strata's default 2-GPU build (`--parallel 1 --gpus 2 --tp 1`) **cannot run 4 slots**: its engine
+  rejects `--parallel > 1` with `--gpus 2` (it requires `--gpus 1`), so the server serializes concurrent
+  requests. Sessions 2-4 waited 3.7-17.6 s for the engine, and aggregate throughput stayed at ~54 tok/s.
+  MUTRATTA starts all four slots together (TTFT 0.5-0.8 s) and keeps all four decoding concurrently.
+- Quality: **KL 0.00022** (Strata -> MUTRATTA, top-1 97.7%) — effectively lossless on the same weights.
+- Single-session coding/prose is roughly at parity (58.3 vs 57.5 tok/s, +1.4%; prose +9-11%, coding mixed);
+  MUTRATTA's gain is concurrency and long-context throughput.
+
 ## Results
-
-### Coding vs prose: MUTRATTA vs stock Strata
-
-Same model files, same drafter, same prompts and sampling; one request at a time, streamed through
-`/v1/chat/completions`.  Decode tok/s is timed on the client: `(completion_tokens - 1) / (last token - first
-token)`, 256 output tokens per request, 2 seeds per prompt (`mutratta/bench/bench.py`).  Both servers ran
-uncapped on this machine (the 1500 MHz clock lock is unavailable while NVML reports a driver/library version
-mismatch).  Raw rows: `mutratta/bench/results/mutratta.jsonl` and `strata.jsonl`; summary:
-`mutratta/bench/results/summary.md`.
-
-| engine | code | code_debug | prose_explain | prose_essay | all |
-|---|---:|---:|---:|---:|---:|
-| **MUTRATTA** | **57.4 / 57.4** | 71.8 / 71.8 | **53.7 / 53.7** | **50.1 / 50.1** | **58.3 / 55.1** |
-| Strata (upstream `0ad1f3d24`) | 54.4 / 54.4 | **81.3 / 81.3** | 49.3 / 49.3 | 45.0 / 45.0 | 57.5 / 50.4 |
-| delta | +5.5% | -11.7% | +8.9% | +11.3% | +1.4% |
-
-Each cell is mean / median tok/s.  On this single-session test MUTRATTA is clearly faster on prose (+9-11%) and
-on the first coding prompt (+5.5%); the second coding prompt favoured stock Strata, which was running its
-single-slot lookahead path (`suffix=1`) while the production MUTRATTA profile fixes `GLIMMER_SUFFIX=0` for the
-4-slot batcher.  Overall the single-session averages are within noise of each other.  MUTRATTA's larger gain
-is on its intended workload: **4 concurrent sessions** (next section).
 
 ### 4 concurrent sessions: MUTRATTA vs stock Strata default
 
@@ -63,6 +56,27 @@ the 2nd-4th sessions wait 3.7-17.6 s for the engine (TTFT) and aggregate through
 (~54 tok/s), while MUTRATTA starts all four slots together (TTFT 0.5-0.8 s) and reaches **243.6 tok/s**
 aggregate.  Stock was not modified for this test; the `--gpus 1 --parallel 4` path it advertises in code is
 not the default 2-GPU setup and was not used.
+
+### Single-session coding vs prose: MUTRATTA vs stock Strata
+
+Same model files, same drafter, same prompts and sampling; one request at a time, streamed through
+`/v1/chat/completions`.  Decode tok/s is timed on the client: `(completion_tokens - 1) / (last token - first
+token)`, 256 output tokens per request, 2 seeds per prompt (`mutratta/bench/bench.py`).  Both servers ran
+uncapped on this machine (the 1500 MHz clock lock is unavailable while NVML reports a driver/library version
+mismatch).  Raw rows: `mutratta/bench/results/mutratta.jsonl` and `strata.jsonl`; summary:
+`mutratta/bench/results/summary.md`.
+
+| engine | code | code_debug | prose_explain | prose_essay | all |
+|---|---:|---:|---:|---:|---:|
+| **MUTRATTA** | **57.4 / 57.4** | 71.8 / 71.8 | **53.7 / 53.7** | **50.1 / 50.1** | **58.3 / 55.1** |
+| Strata (upstream `0ad1f3d24`) | 54.4 / 54.4 | **81.3 / 81.3** | 49.3 / 49.3 | 45.0 / 45.0 | 57.5 / 50.4 |
+| delta | +5.5% | -11.7% | +8.9% | +11.3% | +1.4% |
+
+Each cell is mean / median tok/s.  On this single-session test MUTRATTA is clearly faster on prose (+9-11%) and
+on the first coding prompt (+5.5%); the second coding prompt favoured stock Strata, which was running its
+single-slot lookahead path (`suffix=1`) while the production MUTRATTA profile fixes `GLIMMER_SUFFIX=0` for the
+4-slot batcher.  Overall the single-session averages are within noise of each other.  MUTRATTA's larger gain
+is on its intended workload: **4 concurrent sessions** (see above).
 
 ### 4-session long-context profile
 
@@ -97,8 +111,9 @@ sparse long-context selector is not exercised here; sparse-vs-dense greedy check
 
 ## What was changed
 
-MUTRATTA keeps Strata's model/loader/server structure and adds the Glimmer engine work in
-`engine/src/glimmer/`:
+MUTRATTA keeps Strata's model/loader/server structure.  Its changes are **optimizations to allow 4
+concurrent sessions to run efficiently** on two RTX 3060s (plus the long-context paths those sessions need).
+Concretely, in `engine/src/glimmer/`:
 
 1. **2-GPU TP paged KV + sparse attention**: TP=2 with per-rank weights, lazy VMM global KV pages, per-slot
    KV rings, paged FlashAttention prefill (dense + sparse page selector), grouped multi-row sparse decode
