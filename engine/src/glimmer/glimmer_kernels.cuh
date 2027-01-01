@@ -694,6 +694,50 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
     }
 }
 
+// Archive variant: normalize + RoPE a batch of sampled taps at arbitrary per-row absolute
+// positions into linear cache rows (row-major [T, n_kv, head_dim]) for draft history archiving.
+__global__ void k_arch_qk_norm_rope_kv(const float* __restrict__ k, const float* __restrict__ v,
+                                       const float* __restrict__ k_norm,
+                                       __half* __restrict__ out_k, __half* __restrict__ out_v,
+                                       const int* __restrict__ row_pos,
+                                       int T, int n_kv, int head_dim,
+                                       float eps, float rope_base) {
+    const int kv_h = blockIdx.x;
+    const int row = blockIdx.y;
+    if (row >= T) return;
+    const int tid = threadIdx.x;
+    const int half_d = head_dim >> 1;
+    const int i0 = tid;
+    const int i1 = tid + half_d;
+    const int pos = row_pos[row];
+    const float* kr = k + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+    float x0 = kr[i0];
+    float x1 = kr[i1];
+    float sq = x0 * x0 + x1 * x1;
+    __shared__ float warp_sq[2];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, d);
+    if (lane == 0) warp_sq[warp] = sq;
+    __syncthreads();
+    if (tid == 0) warp_sq[0] = rsqrtf((warp_sq[0] + warp_sq[1]) / static_cast<float>(head_dim) + eps);
+    __syncthreads();
+    const float inv = warp_sq[0];
+    x0 = x0 * inv * k_norm[i0];
+    x1 = x1 * inv * k_norm[i1];
+    const float freq = rope_inv_freq(tid, head_dim, rope_base);
+    float sn, cs;
+    rope_sincos(pos, freq, sn, cs);
+    const float rx0 = x0 * cs - x1 * sn;
+    const float rx1 = x0 * sn + x1 * cs;
+    const size_t dst_off = (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+    out_k[dst_off + i0] = __float2half_rn(rx0);
+    out_k[dst_off + i1] = __float2half_rn(rx1);
+    const float* vr = v + (static_cast<size_t>(row) * n_kv + kv_h) * head_dim;
+    out_v[dst_off + i0] = __float2half_rn(vr[i0]);
+    out_v[dst_off + i1] = __float2half_rn(vr[i1]);
+}
+
 // Causal (or non-causal) GQA attention: 1 warp (32 threads) per (head, row), 4 dims per thread (head_dim=128)
 // Grid: (n_head, T), Block: 32
 __global__ void k_gqa_attention(const float* __restrict__ q,

@@ -1333,6 +1333,32 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
 //    - All 16 tokens in a DFlash-2 block share 1 single KV ring stream per KV head!
 //    - Drop-in compatible with `strata::glimmer::kernels::launch_gqa_split_reduce`.
 // ============================================================================
+__device__ __forceinline__ void split_load_kv_stage_tile(
+    __half (&sk)[kSplitTile][kSplitLd], __half (&sv)[kSplitTile][kSplitLd],
+    const __half* stage_k, const __half* stage_v,
+    int n_kv, int kvh, int stage_base, int stage_end, int tid) {
+#if GLIMMER_FATC_SM80
+    const int piece = tid & 15; // 16 pieces of 8 halves (16B) per 128-dim row
+    const int j0 = tid >> 4;    // 0..7
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int j = j0 + p * 8;
+        if (stage_base + j < stage_end) {
+            const size_t off = (static_cast<size_t>(stage_base + j) * n_kv + kvh) * kHeadDim + piece * 8;
+            cp16_async(&sk[j][piece * 8], stage_k + off);
+            cp16_async(&sv[j][piece * 8], stage_v + off);
+        } else {
+            *reinterpret_cast<uint4*>(&sk[j][piece * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sv[j][piece * 8]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    cp_commit();
+#else
+    (void)sk; (void)sv; (void)stage_k; (void)stage_v;
+    (void)n_kv; (void)kvh; (void)stage_base; (void)stage_end; (void)tid;
+#endif
+}
+
 __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
     const float* __restrict__ q,
     const __half* __restrict__ cache_k,
@@ -1343,7 +1369,10 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
     const int* __restrict__ d_kv_len,
     int T, int n_head, int n_kv, int sw_win, int kv_cap,
     float scale, int num_splits, int split_stride,
-    const int* __restrict__ d_min_pos = nullptr) {
+    const int* __restrict__ d_min_pos,
+    const __half* __restrict__ stage_k,
+    const __half* __restrict__ stage_v,
+    int stage_n) {
 #if GLIMMER_FATC_SM80
     __shared__ SplitTcSmem sm;
 
@@ -1381,8 +1410,14 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
     const int chunk_sz = (n_pos + num_splits - 1) / num_splits;
     const int sp_start = sp * chunk_sz;
     const int sp_end = min(sp_start + chunk_sz, n_pos);
+    const bool use_stage = (stage_n > 0 && stage_k != nullptr && stage_v != nullptr);
+    const int st_chunk = use_stage ? ((stage_n + num_splits - 1) / num_splits) : 0;
+    const int st_start = sp * st_chunk;
+    const int st_end = use_stage ? min(st_start + st_chunk, stage_n) : 0;
+    const bool has_win = sp_start < sp_end;
+    const bool has_stage = st_start < st_end;
 
-    if (sp_start >= sp_end) {
+    if (!has_win && !has_stage) {
         if (c == 0) {
             if (vA) { part_m[idxA] = neg_inf_f32(); part_l[idxA] = 0.0f; }
             if (vB) { part_m[idxB] = neg_inf_f32(); part_l[idxB] = 0.0f; }
@@ -1419,100 +1454,111 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
 #pragma unroll
     for (int n = 0; n < 16; ++n) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f; }
 
-    int buf = 0;
-    split_load_kv_tile<kKvFp16>(sm.k[0], sm.v[0], cache_k, cache_v,
-                                n_kv, kvh, p0, sp_start, sp_end, kv_cap, kv_mask, tid);
+    auto compute_tile = [&](int bbuf, int nvalid) {
+        if (!warp_active) return;
+        float sc[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) { sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f; }
+#pragma unroll
+        for (int d = 0; d < 8; ++d) {
+#pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                uint32_t bb[4];
+                ldsm_x4(bb, &sm.k[bbuf][8 * (2 * np + (lane >> 4)) + (lane & 7)][d * 16 + ((lane >> 3) & 1) * 8]);
+                mma_f16_f32_m16n8k16(sc[2 * np + 0], qf[d], bb[0], bb[1]);
+                mma_f16_f32_m16n8k16(sc[2 * np + 1], qf[d], bb[2], bb[3]);
+            }
+        }
 
-    for (int tile = sp_start; tile < sp_end; tile += kSplitTile) {
+        float mxA = -1e30f, mxB = -1e30f;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int j = 8 * n + 2 * c + e;
+                const bool ok = (j < nvalid);
+                const float a = (ok && vA) ? (sc[n][e] * scale) : -1e30f;
+                const float b = (ok && vB) ? (sc[n][2 + e] * scale) : -1e30f;
+                sc[n][e] = a;
+                sc[n][2 + e] = b;
+                mxA = fmaxf(mxA, a);
+                mxB = fmaxf(mxB, b);
+            }
+        }
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 1));
+        mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 2));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 1));
+        mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 2));
+
+        const float mnA = fmaxf(mrA, mxA);
+        const float mnB = fmaxf(mrB, mxB);
+        const float corA = (mrA > -1e29f && mnA > -1e29f) ? __expf(mrA - mnA) : 0.0f;
+        const float corB = (mrB > -1e29f && mnB > -1e29f) ? __expf(mrB - mnB) : 0.0f;
+        mrA = mnA;
+        mrB = mnB;
+
+        float suA = 0.0f, suB = 0.0f;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float pa = (sc[n][e] > -1e29f) ? __expf(sc[n][e] - mnA) : 0.0f;
+                const float pb = (sc[n][2 + e] > -1e29f) ? __expf(sc[n][2 + e] - mnB) : 0.0f;
+                sc[n][e] = pa;
+                sc[n][2 + e] = pb;
+                suA += pa;
+                suB += pb;
+            }
+        }
+        lrA = lrA * corA + suA;
+        lrB = lrB * corB + suB;
+
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            acc[n][0] *= corA; acc[n][1] *= corA;
+            acc[n][2] *= corB; acc[n][3] *= corB;
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            uint32_t a[4];
+            a[0] = pack_h2_sat(sc[2 * kk][0] * kPScale, sc[2 * kk][1] * kPScale);
+            a[1] = pack_h2_sat(sc[2 * kk][2] * kPScale, sc[2 * kk][3] * kPScale);
+            a[2] = pack_h2_sat(sc[2 * kk + 1][0] * kPScale, sc[2 * kk + 1][1] * kPScale);
+            a[3] = pack_h2_sat(sc[2 * kk + 1][2] * kPScale, sc[2 * kk + 1][3] * kPScale);
+#pragma unroll
+            for (int np = 0; np < 8; ++np) {
+                uint32_t bb[4];
+                ldsm_x4_t(bb, &sm.v[bbuf][16 * kk + (lane & 15)][np * 16 + (lane >> 4) * 8]);
+                mma_f16_f32_m16n8k16(acc[2 * np + 0], a, bb[0], bb[1]);
+                mma_f16_f32_m16n8k16(acc[2 * np + 1], a, bb[2], bb[3]);
+            }
+        }
+    };
+
+    int buf = 0;
+    if (has_win) {
+        split_load_kv_tile<kKvFp16>(sm.k[0], sm.v[0], cache_k, cache_v,
+                                    n_kv, kvh, p0, sp_start, sp_end, kv_cap, kv_mask, tid);
+        for (int tile = sp_start; tile < sp_end; tile += kSplitTile) {
+            cp_wait0();
+            __syncthreads();
+            const int nxt = buf ^ 1;
+            if (tile + kSplitTile < sp_end) {
+                split_load_kv_tile<kKvFp16>(sm.k[nxt], sm.v[nxt], cache_k, cache_v,
+                                            n_kv, kvh, p0, tile + kSplitTile, sp_end, kv_cap, kv_mask, tid);
+            }
+            compute_tile(buf, min(kSplitTile, sp_end - tile));
+            buf = nxt;
+        }
+    }
+    if (has_stage) {
+        __syncthreads();
+        split_load_kv_stage_tile(sm.k[0], sm.v[0], stage_k, stage_v,
+                                 n_kv, kvh, st_start, st_end, tid);
         cp_wait0();
         __syncthreads();
-        const int nxt = buf ^ 1;
-        if (tile + kSplitTile < sp_end) {
-            split_load_kv_tile<kKvFp16>(sm.k[nxt], sm.v[nxt], cache_k, cache_v,
-                                        n_kv, kvh, p0, tile + kSplitTile, sp_end, kv_cap, kv_mask, tid);
-        }
-
-        if (warp_active) {
-            float sc[4][4];
-#pragma unroll
-            for (int n = 0; n < 4; ++n) { sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f; }
-#pragma unroll
-            for (int d = 0; d < 8; ++d) {
-#pragma unroll
-                for (int np = 0; np < 2; ++np) {
-                    uint32_t b[4];
-                    ldsm_x4(b, &sm.k[buf][8 * (2 * np + (lane >> 4)) + (lane & 7)][d * 16 + ((lane >> 3) & 1) * 8]);
-                    mma_f16_f32_m16n8k16(sc[2 * np + 0], qf[d], b[0], b[1]);
-                    mma_f16_f32_m16n8k16(sc[2 * np + 1], qf[d], b[2], b[3]);
-                }
-            }
-
-            float mxA = -1e30f, mxB = -1e30f;
-#pragma unroll
-            for (int n = 0; n < 4; ++n) {
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int j = 8 * n + 2 * c + e;
-                    const bool ok = (tile + j < sp_end);
-                    const float a = (ok && vA) ? (sc[n][e] * scale) : -1e30f;
-                    const float b = (ok && vB) ? (sc[n][2 + e] * scale) : -1e30f;
-                    sc[n][e] = a;
-                    sc[n][2 + e] = b;
-                    mxA = fmaxf(mxA, a);
-                    mxB = fmaxf(mxB, b);
-                }
-            }
-            mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 1));
-            mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, 2));
-            mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 1));
-            mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, 2));
-
-            const float mnA = fmaxf(mrA, mxA);
-            const float mnB = fmaxf(mrB, mxB);
-            const float corA = (mrA > -1e29f && mnA > -1e29f) ? __expf(mrA - mnA) : 0.0f;
-            const float corB = (mrB > -1e29f && mnB > -1e29f) ? __expf(mrB - mnB) : 0.0f;
-            mrA = mnA;
-            mrB = mnB;
-
-            float suA = 0.0f, suB = 0.0f;
-#pragma unroll
-            for (int n = 0; n < 4; ++n) {
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const float pa = (sc[n][e] > -1e29f) ? __expf(sc[n][e] - mnA) : 0.0f;
-                    const float pb = (sc[n][2 + e] > -1e29f) ? __expf(sc[n][2 + e] - mnB) : 0.0f;
-                    sc[n][e] = pa;
-                    sc[n][2 + e] = pb;
-                    suA += pa;
-                    suB += pb;
-                }
-            }
-            lrA = lrA * corA + suA;
-            lrB = lrB * corB + suB;
-
-#pragma unroll
-            for (int n = 0; n < 16; ++n) {
-                acc[n][0] *= corA; acc[n][1] *= corA;
-                acc[n][2] *= corB; acc[n][3] *= corB;
-            }
-
-#pragma unroll
-            for (int kk = 0; kk < 2; ++kk) {
-                uint32_t a[4];
-                a[0] = pack_h2_sat(sc[2 * kk][0] * kPScale, sc[2 * kk][1] * kPScale);
-                a[1] = pack_h2_sat(sc[2 * kk][2] * kPScale, sc[2 * kk][3] * kPScale);
-                a[2] = pack_h2_sat(sc[2 * kk + 1][0] * kPScale, sc[2 * kk + 1][1] * kPScale);
-                a[3] = pack_h2_sat(sc[2 * kk + 1][2] * kPScale, sc[2 * kk + 1][3] * kPScale);
-#pragma unroll
-                for (int np = 0; np < 8; ++np) {
-                    uint32_t b[4];
-                    ldsm_x4_t(b, &sm.v[buf][16 * kk + (lane & 15)][np * 16 + (lane >> 4) * 8]);
-                    mma_f16_f32_m16n8k16(acc[2 * np + 0], a, b[0], b[1]);
-                    mma_f16_f32_m16n8k16(acc[2 * np + 1], a, b[2], b[3]);
-                }
-            }
-        }
-        buf = nxt;
+        compute_tile(0, st_end - st_start);
     }
 
     if (warp_active) {
@@ -1548,6 +1594,7 @@ __global__ void __launch_bounds__(128, 2) k_dflash_gqa4_splitk_tc(
     (void)q; (void)cache_k; (void)cache_v; (void)part_o; (void)part_m; (void)part_l;
     (void)d_kv_len; (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap;
     (void)scale; (void)num_splits; (void)split_stride; (void)d_min_pos;
+    (void)stage_k; (void)stage_v; (void)stage_n;
 #endif
 }
 
@@ -2552,7 +2599,8 @@ inline bool launch_dflash_gqa4_splitk_tc(
     const int* d_kv_len, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, float scale,
     int num_splits, int sm_major, cudaStream_t stream,
-    int split_stride = 0, const int* d_min_pos = nullptr) {
+    int split_stride = 0, const int* d_min_pos = nullptr,
+    const __half* stage_k = nullptr, const __half* stage_v = nullptr, int stage_n = 0) {
     if (sm_major < 8 || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_kv_len) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 4) return false;
     if (num_splits <= 0 || num_splits > 64) return false;
@@ -2563,7 +2611,8 @@ inline bool launch_dflash_gqa4_splitk_tc(
     const dim3 grid(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + 15) / 16), static_cast<unsigned>(num_splits));
     detail::k_dflash_gqa4_splitk_tc<<<grid, 128, 0, stream>>>(
         q, cache_k, cache_v, part_o, part_m, part_l, d_kv_len, T, n_head, n_kv,
-        sw_win, kv_cap, scale, num_splits, eff_stride, d_min_pos);
+        sw_win, kv_cap, scale, num_splits, eff_stride, d_min_pos,
+        stage_k, stage_v, stage_n);
     return cudaGetLastError() == cudaSuccess;
 }
 

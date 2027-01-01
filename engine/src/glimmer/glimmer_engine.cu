@@ -1320,6 +1320,12 @@ struct DeviceWorkspace {
     std::vector<__half*> df_cache_k;
     std::vector<__half*> df_cache_v;
 
+    // Draft history staging buffers (HiDraft-style evidence rows)
+    std::vector<__half*> df_stage_k; // [n_layers][parallel_slots][kDraftStageRows][n_kv][head_dim]
+    std::vector<__half*> df_stage_v;
+    __half* df_arch_kv = nullptr;    // [n_layers*2][16][n_kv][head_dim] sampled-tap KV scratch
+    int32_t* df_arch_row_pos = nullptr; // [16] absolute positions of sampled rows
+
     // Zero-copy host-mapped global KV allocations (0 VRAM bytes)
     std::vector<std::unique_ptr<HostMappedBuf>> host_kv_bufs;
     size_t host_kv_bytes = 0;
@@ -1526,6 +1532,109 @@ void prescan_gguf_for_planner(const std::string& target_gguf, const std::string&
     }
 }
 
+constexpr int kDraftSampleStride = 16;
+constexpr int kDraftArchivePageTokens = 256;
+constexpr int kDraftStageRows = 256;
+
+// Host-side archive of sampled DFlash draft KV rows (one row per 16 committed positions,
+// grouped into 256-token pages with lazy allocation). Used to stage historical evidence rows
+// into the draft attention kernel at long context.
+struct DraftArchivePage {
+    uint16_t valid = 0;
+    std::vector<uint8_t> data;
+};
+
+struct DraftArchive {
+    size_t row_bytes = 0;
+    std::vector<std::unique_ptr<DraftArchivePage>> pages;
+
+    explicit DraftArchive(size_t rb = 0) : row_bytes(rb) {}
+    DraftArchive(const DraftArchive& o) : row_bytes(o.row_bytes) {
+        pages.resize(o.pages.size());
+        for (size_t i = 0; i < o.pages.size(); ++i) {
+            if (!o.pages[i]) continue;
+            auto pg = std::make_unique<DraftArchivePage>();
+            pg->valid = o.pages[i]->valid;
+            pg->data = o.pages[i]->data;
+            pages[i] = std::move(pg);
+        }
+    }
+    DraftArchive& operator=(const DraftArchive& o) {
+        if (this == &o) return *this;
+        row_bytes = o.row_bytes;
+        pages.clear();
+        pages.resize(o.pages.size());
+        for (size_t i = 0; i < o.pages.size(); ++i) {
+            if (!o.pages[i]) continue;
+            auto pg = std::make_unique<DraftArchivePage>();
+            pg->valid = o.pages[i]->valid;
+            pg->data = o.pages[i]->data;
+            pages[i] = std::move(pg);
+        }
+        return *this;
+    }
+
+    void put(int pos, const uint8_t* row) {
+        if (pos < 0 || row_bytes == 0) return;
+        const int off = pos % kDraftArchivePageTokens;
+        if (off % kDraftSampleStride != 0) return;
+        const int page_idx = pos / kDraftArchivePageTokens;
+        const int sample = off / kDraftSampleStride;
+        if (static_cast<int>(pages.size()) <= page_idx) pages.resize(static_cast<size_t>(page_idx) + 1u);
+        if (!pages[static_cast<size_t>(page_idx)]) {
+            auto pg = std::make_unique<DraftArchivePage>();
+            pg->data.resize(static_cast<size_t>(kDraftArchivePageTokens / kDraftSampleStride) * row_bytes);
+            pages[static_cast<size_t>(page_idx)] = std::move(pg);
+        }
+        auto& pg = *pages[static_cast<size_t>(page_idx)];
+        std::memcpy(pg.data.data() + static_cast<size_t>(sample) * row_bytes, row, row_bytes);
+        pg.valid = static_cast<uint16_t>(pg.valid | (uint16_t(1) << sample));
+    }
+
+    bool has(int pos) const {
+        if (pos < 0 || row_bytes == 0) return false;
+        const int off = pos % kDraftArchivePageTokens;
+        if (off % kDraftSampleStride != 0) return false;
+        const int page_idx = pos / kDraftArchivePageTokens;
+        if (page_idx < 0 || page_idx >= static_cast<int>(pages.size()) || !pages[static_cast<size_t>(page_idx)]) return false;
+        return (pages[static_cast<size_t>(page_idx)]->valid & (uint16_t(1) << (off / kDraftSampleStride))) != 0;
+    }
+
+    const uint8_t* row(int pos) const {
+        if (!has(pos)) return nullptr;
+        const int page_idx = pos / kDraftArchivePageTokens;
+        const int sample = (pos % kDraftArchivePageTokens) / kDraftSampleStride;
+        return pages[static_cast<size_t>(page_idx)]->data.data() + static_cast<size_t>(sample) * row_bytes;
+    }
+
+    bool any_at_or_after(int first) const {
+        if (first < 0) first = 0;
+        for (int p = first / kDraftArchivePageTokens; p < static_cast<int>(pages.size()); ++p) {
+            const auto& pg = pages[static_cast<size_t>(p)];
+            if (!pg) continue;
+            for (int s = 0; s < kDraftArchivePageTokens / kDraftSampleStride; ++s) {
+                const int pos = p * kDraftArchivePageTokens + s * kDraftSampleStride;
+                if (pos >= first && (pg->valid & (uint16_t(1) << s))) return true;
+            }
+        }
+        return false;
+    }
+
+    void erase_from(int first) {
+        if (first < 0) first = 0;
+        const int first_page = first / kDraftArchivePageTokens;
+        for (int p = first_page; p < static_cast<int>(pages.size()); ++p) {
+            auto& pg = pages[static_cast<size_t>(p)];
+            if (!pg) continue;
+            for (int s = 0; s < kDraftArchivePageTokens / kDraftSampleStride; ++s) {
+                const int pos = p * kDraftArchivePageTokens + s * kDraftSampleStride;
+                if (pos >= first) pg->valid = static_cast<uint16_t>(pg->valid & ~(uint16_t(1) << s));
+            }
+            if (!pg->valid) pages[static_cast<size_t>(p)].reset();
+        }
+    }
+};
+
 struct BatchSlotRuntime {
     std::unique_ptr<SuffixDrafter> suffix;
     bool active = false;
@@ -1543,6 +1652,11 @@ struct BatchSlotRuntime {
     bool draft_ready = false;        // per-slot DFlash draft KV cache populated
     int64_t draft_valid_lo = 0;      // earliest position with valid draft KV (ring-limited)
     int bounds_done_pages = 0;       // sparse page bounds summarized for full committed pages
+    std::shared_ptr<DraftArchive> draft_archive; // sampled draft KV history (HiDraft-style)
+    uint64_t staged_hash = 0;        // hash of currently staged historical rows
+    int staged_count = 0;            // number of staged rows currently valid in GPU stage buffers
+    int staged_anchor = -1;          // slot pos at last history selection
+    bool stage_attempted = false;    // selection already attempted since admission/refresh
 };
 
 } // namespace
@@ -1636,6 +1750,16 @@ struct GlimmerEngine::Impl {
     float sparse_alpha = 1.0f;
     int sparse_normalize = 1;
     struct DfIngestRow { int slot = 0; int row_off = 0; int T = 0; int pos = 0; };
+    bool draft_archive_enabled = false;
+    int hidraft_max_rows = kDraftStageRows;
+    int hidraft_refresh = 32;
+    int hidraft_mode = 0;
+    int64_t bdf_prof_stage_sel = 0;
+    int64_t bdf_prof_stage_up = 0;
+    int64_t bdf_prof_stage_rows = 0;
+    int64_t bdf_prof_committed = 0;
+    int64_t bdf_prof_offered = 0;
+    int64_t bdf_prof_accepted = 0;
     double bdf_prof_draft_s = 0.0;
     double bdf_prof_target_s = 0.0;
     double bdf_prof_ingest_s = 0.0;
@@ -1658,6 +1782,11 @@ struct GlimmerEngine::Impl {
     PinnedBuf<float> h_df_cand_q_sel;
     PinnedBuf<int32_t> h_df_slot_pos;
     PinnedBuf<int32_t> h_df_slot_len;
+    PinnedBuf<__half> h_arch_chunk;      // [n_layers*2*16][n_kv][head_dim] D2H staging
+    PinnedBuf<int32_t> h_arch_pos;       // [16] sampled row positions H2D
+    PinnedBuf<int32_t> h_sparse_pages;   // [parallel_slots][max_pages_per_slot] D2H
+    PinnedBuf<int32_t> h_sparse_counts;  // [parallel_slots] D2H
+    PinnedBuf<uint8_t> h_stage_upload;   // [parallel_slots][kDraftStageRows][row_bytes] H2D staging
 
     // Profiling state
     struct OpStat { double ms = 0.0; uint64_t calls = 0; double bytes = 0.0; };
@@ -2914,6 +3043,24 @@ struct GlimmerEngine::Impl {
                 std::fprintf(stderr, "[glimmer] batch dflash enabled: M=%d offer_k=%d slots=%d max_rows=%d draft_ring=%d sw_win=%d\n",
                              draft_block_m, draft_offer_k, parallel_slots,
                              parallel_slots * draft_block_m, draft_kv_ring_cap, draft_sw_win);
+                if (const char* h = std::getenv("GLIMMER_HIDRAFT")) {
+                    if (std::atoi(h) != 0 && model.df_cfg.n_head == 32 && model.df_cfg.n_kv == 8 &&
+                        model.df_cfg.head_dim == 128 && model.df_cfg.n_layers > 0) {
+                        draft_archive_enabled = true;
+                        if (const char* e = std::getenv("GLIMMER_HIDRAFT_ROWS")) {
+                            const int v = std::atoi(e);
+                            if (v >= 1 && v <= kDraftStageRows) hidraft_max_rows = v;
+                        }
+                        if (const char* e = std::getenv("GLIMMER_HIDRAFT_REFRESH")) {
+                            const int v = std::atoi(e);
+                            if (v >= 0) hidraft_refresh = v;
+                        }
+                        if (const char* e = std::getenv("GLIMMER_HIDRAFT_MODE")) {
+                            const int v = std::atoi(e);
+                            if (v >= 0 && v <= 3) hidraft_mode = v;
+                        }
+                    }
+                }
             }
         }
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
@@ -3344,6 +3491,21 @@ struct GlimmerEngine::Impl {
                     w.df_cache_k[static_cast<size_t>(l)] = w.alloc<__half>(elems);
                     w.df_cache_v[static_cast<size_t>(l)] = w.alloc<__half>(elems);
                 }
+                if (paged_batch_active && draft_archive_enabled) {
+                    const size_t stage_slot_elems = static_cast<size_t>(kDraftStageRows) *
+                                                    static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim);
+                    const size_t stage_elems = cache_slots * stage_slot_elems;
+                    w.df_stage_k.assign(static_cast<size_t>(dc.n_layers), nullptr);
+                    w.df_stage_v.assign(static_cast<size_t>(dc.n_layers), nullptr);
+                    for (int l = 0; l < dc.n_layers; ++l) {
+                        w.df_stage_k[static_cast<size_t>(l)] = w.alloc<__half>(stage_elems);
+                        w.df_stage_v[static_cast<size_t>(l)] = w.alloc<__half>(stage_elems);
+                    }
+                    const size_t arch_elems = static_cast<size_t>(dc.n_layers) * 2u * 16u *
+                                              static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim);
+                    w.df_arch_kv = w.alloc<__half>(arch_elems);
+                    w.df_arch_row_pos = w.alloc<int32_t>(16u);
+                }
             }
 
             // Allocate KV caches: either Paged Multi-Request pools (parallel_slots > 1) or Solo pools (C1).
@@ -3633,6 +3795,8 @@ struct GlimmerEngine::Impl {
                     w.sparse_pages = w.alloc<int32_t>(
                         static_cast<size_t>(parallel_slots) * static_cast<size_t>(max_pages_per_slot));
                     w.sparse_counts = w.alloc<int32_t>(static_cast<size_t>(parallel_slots));
+                    GLIMMER_CUDA_CHECK(cudaMemsetAsync(
+                        w.sparse_counts, 0, static_cast<size_t>(parallel_slots) * sizeof(int32_t), w.stream));
                 }
                 GLIMMER_CUDA_CHECK(cudaSetDevice(0));
                 sparse_ready = true;
@@ -3646,6 +3810,25 @@ struct GlimmerEngine::Impl {
                 sparse_attn_enabled = false;
                 sparse_ready = false;
             }
+        }
+        if (draft_archive_enabled && paged_batch_active && sparse_ready) {
+            const auto& dc = model.df_cfg;
+            const size_t kvdim = static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim);
+            const size_t row_bytes = static_cast<size_t>(dc.n_layers) * 2u * kvdim * sizeof(__half);
+            h_arch_chunk.alloc(static_cast<size_t>(dc.n_layers) * 2u * 16u * kvdim);
+            h_arch_pos.alloc(16u);
+            h_sparse_pages.alloc(static_cast<size_t>(parallel_slots) * static_cast<size_t>(std::max(1, max_pages_per_slot)));
+            h_sparse_counts.alloc(static_cast<size_t>(parallel_slots));
+            h_stage_upload.alloc(static_cast<size_t>(parallel_slots) * static_cast<size_t>(kDraftStageRows) * row_bytes);
+            std::fprintf(stderr,
+                         "[glimmer] hidraft enabled: stride=%d stage_rows=%d(max=%d) page_tokens=%d refresh=%d mode=%d row_bytes=%zu "
+                         "stage_upload=%.1f MiB sparse_pages=%.1f KiB\n",
+                         kDraftSampleStride, kDraftStageRows, hidraft_max_rows, kDraftArchivePageTokens,
+                         hidraft_refresh, hidraft_mode, row_bytes,
+                         static_cast<double>(parallel_slots * kDraftStageRows * row_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(parallel_slots * max_pages_per_slot * 4) / 1024.0);
+        } else if (draft_archive_enabled) {
+            draft_archive_enabled = false;
         }
         if (elastic && !paged_batch_active && kv_mapped_tokens == 0) {
             kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
@@ -8756,6 +8939,184 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    void ingest_draft_archive_samples_slot(int slot, int row_off, int T, int pos0) {
+        if (!draft_archive_enabled || !model.df_cfg.enabled || T <= 0) return;
+        const auto& dc = model.df_cfg;
+        auto& w = ws[model.draft_device];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        const int H = model.cfg.n_embd;
+        const int kvdim = dc.n_kv * dc.head_dim;
+        int sample_rows[kDraftStageRows];
+        int sample_pos[kDraftStageRows];
+        int ns = 0;
+        for (int r = 0; r < T; ++r) {
+            const int p = pos0 + r;
+            if (p < 0 || (p % kDraftSampleStride) != 0) continue;
+            if (ns >= kDraftStageRows) break;
+            sample_rows[ns] = row_off + r;
+            sample_pos[ns] = p;
+            ++ns;
+        }
+        if (ns == 0) return;
+        auto& st = batch_slots_state[static_cast<size_t>(slot)];
+        const size_t row_bytes = static_cast<size_t>(dc.n_layers) * 2u * static_cast<size_t>(kvdim) * sizeof(__half);
+        if (!st.draft_archive) {
+            st.draft_archive = std::make_shared<DraftArchive>(row_bytes);
+        } else if (st.draft_archive.use_count() > 1) {
+            st.draft_archive = std::make_shared<DraftArchive>(*st.draft_archive);
+        }
+        for (int i = 0; i < ns; ++i) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                w.df_pack + static_cast<size_t>(i) * 5u * static_cast<size_t>(H),
+                w.taps + static_cast<size_t>(sample_rows[i]) * 5u * static_cast<size_t>(H),
+                static_cast<size_t>(5u * H) * sizeof(float), cudaMemcpyDeviceToDevice, w.stream));
+            h_arch_pos.get()[i] = sample_pos[i];
+        }
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_arch_row_pos, h_arch_pos.get(),
+                                           static_cast<size_t>(ns) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, w.stream));
+        project(w, model.df_fc, w.df_pack, w.df_ctx, ns, false);
+        kernels::launch_rmsnorm(w.df_ctx, model.df_hidden_norm.d_ptr, w.df_ctx,
+                                ns, dc.n_embd, dc.rms_eps, w.stream);
+        for (int l = 0; l < dc.n_layers; ++l) {
+            const auto& dl = model.df_layers[static_cast<size_t>(l)];
+            project(w, dl.wk, w.df_ctx, w.k, ns, l > 0);
+            project(w, dl.wv, w.df_ctx, w.v, ns, true);
+            __half* out_k = w.df_arch_kv + static_cast<size_t>(2 * l) * 16u * static_cast<size_t>(kvdim);
+            __half* out_v = w.df_arch_kv + static_cast<size_t>(2 * l + 1) * 16u * static_cast<size_t>(kvdim);
+            kernels::k_arch_qk_norm_rope_kv<<<dim3(static_cast<unsigned>(dc.n_kv), static_cast<unsigned>(ns)),
+                                              static_cast<unsigned>(dc.head_dim / 2), 0, w.stream>>>(
+                w.k, w.v, dl.k_norm.d_ptr, out_k, out_v, w.df_arch_row_pos,
+                ns, dc.n_kv, dc.head_dim, dc.rms_eps, dc.rope_base);
+        }
+        const size_t chunk_elems = static_cast<size_t>(dc.n_layers) * 2u * 16u * static_cast<size_t>(kvdim);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_arch_chunk.get(), w.df_arch_kv,
+                                           chunk_elems * sizeof(__half),
+                                           cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        const size_t seg_bytes = static_cast<size_t>(kvdim) * sizeof(__half);
+        std::vector<uint8_t> row(row_bytes);
+        const uint8_t* host = reinterpret_cast<const uint8_t*>(h_arch_chunk.get());
+        for (int i = 0; i < ns; ++i) {
+            for (int l = 0; l < dc.n_layers; ++l) {
+                for (int kv = 0; kv < 2; ++kv) {
+                    const size_t src_seg = (static_cast<size_t>(2 * l + kv) * 16u) + static_cast<size_t>(i);
+                    std::memcpy(row.data() + static_cast<size_t>(2 * l + kv) * seg_bytes,
+                                host + src_seg * seg_bytes, seg_bytes);
+                }
+            }
+            st.draft_archive->put(sample_pos[i], row.data());
+        }
+    }
+
+    void bdf_stage_draft_history() {
+        if (!draft_archive_enabled || !sparse_ready || max_pages_per_slot <= 0 ||
+            !h_sparse_pages || !h_sparse_counts || !h_stage_upload) return;
+        const auto& dc = model.df_cfg;
+        const int kvdim = dc.n_kv * dc.head_dim;
+        const size_t slot_stage_elems = static_cast<size_t>(kDraftStageRows) * static_cast<size_t>(kvdim);
+        const size_t row_bytes = static_cast<size_t>(dc.n_layers) * 2u * static_cast<size_t>(kvdim) * sizeof(__half);
+        bool any_eligible = false;
+        for (int s = 0; s < parallel_slots; ++s) {
+            const auto& st = batch_slots_state[static_cast<size_t>(s)];
+            if (!st.active || !st.draft_archive || st.pos <= sparse_min_tokens) continue;
+            if (hidraft_refresh > 0 && st.stage_attempted &&
+                st.pos - st.staged_anchor < hidraft_refresh) continue;
+            any_eligible = true;
+            break;
+        }
+        if (!any_eligible) return;
+        auto& dw = ws[model.draft_device];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(dw.stream));
+
+        struct StageSlot { int slot = -1; int n = 0; std::vector<int32_t> rows; };
+        std::vector<StageSlot> uploads;
+        for (int s = 0; s < parallel_slots; ++s) {
+            auto& st = batch_slots_state[static_cast<size_t>(s)];
+            if (!st.active) continue;
+            if (st.pos <= sparse_min_tokens || !st.draft_archive) {
+                st.staged_count = 0;
+                st.staged_hash = 0;
+                st.stage_attempted = false;
+                continue;
+            }
+            if (hidraft_refresh > 0 && st.stage_attempted &&
+                st.pos - st.staged_anchor < hidraft_refresh) continue;
+            const int cnt = h_sparse_counts.get()[s];
+            const int32_t* pages = h_sparse_pages.get() + static_cast<size_t>(s) * static_cast<size_t>(max_pages_per_slot);
+            const int limit = st.pos - draft_sw_win;
+            int recent_start_page = std::max(0, (st.pos + 1 - sparse_recent_tokens)) >> 6;
+            if (recent_start_page < sparse_sink_pages) recent_start_page = sparse_sink_pages;
+            std::vector<int32_t> cand;
+            ++bdf_prof_stage_sel;
+            if (cnt > 0 && limit > 0) {
+                cand.reserve(static_cast<size_t>(std::min(cnt, 512)) * 4u);
+                for (int k = 0; k < cnt; ++k) {
+                    const int lp = pages[k];
+                    if (lp < 0) continue;
+                    if (hidraft_mode == 1 && (lp < sparse_sink_pages || lp >= recent_start_page)) continue;
+                    if (hidraft_mode == 2 && lp < sparse_sink_pages) continue;
+                    if (hidraft_mode == 3 && lp < recent_start_page) continue;
+                    const int start = lp * 64;
+                    if (start >= limit) continue;
+                    const int stop = std::min(start + 64, limit);
+                    int p = ((start + kDraftSampleStride - 1) / kDraftSampleStride) * kDraftSampleStride;
+                    for (; p < stop; p += kDraftSampleStride) {
+                        if (st.draft_archive->has(p)) cand.push_back(p);
+                    }
+                }
+            }
+            const int found = static_cast<int>(cand.size());
+            const int n = std::min(found, hidraft_max_rows);
+            std::vector<int32_t> sel(static_cast<size_t>(n));
+            uint64_t h = 1469598103934665603ULL;
+            for (int j = 0; j < n; ++j) {
+                const int p = cand[static_cast<size_t>(j) * static_cast<size_t>(found) / static_cast<size_t>(n)];
+                sel[static_cast<size_t>(j)] = p;
+                h ^= static_cast<uint64_t>(static_cast<uint32_t>(p));
+                h *= 1099511628211ULL;
+            }
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(n));
+            h *= 1099511628211ULL;
+            st.stage_attempted = true;
+            st.staged_anchor = st.pos;
+            if (n == st.staged_count && h == st.staged_hash) continue;
+            st.staged_hash = h;
+            st.staged_count = n;
+            if (n > 0) uploads.push_back({s, n, std::move(sel)});
+        }
+        if (uploads.empty()) return;
+        for (const auto& up : uploads) {
+            auto& ar = batch_slots_state[static_cast<size_t>(up.slot)].draft_archive;
+            uint8_t* base = h_stage_upload.get() +
+                            static_cast<size_t>(up.slot) * static_cast<size_t>(kDraftStageRows) * row_bytes;
+            for (int j = 0; j < up.n; ++j) {
+                const uint8_t* src = ar->row(up.rows[static_cast<size_t>(j)]);
+                std::memcpy(base + static_cast<size_t>(j) * row_bytes, src, row_bytes);
+            }
+        }
+        const size_t seg_bytes = static_cast<size_t>(kvdim) * sizeof(__half);
+        for (const auto& up : uploads) {
+            ++bdf_prof_stage_up;
+            bdf_prof_stage_rows += up.n;
+            const uint8_t* base = h_stage_upload.get() +
+                                  static_cast<size_t>(up.slot) * static_cast<size_t>(kDraftStageRows) * row_bytes;
+            for (int l = 0; l < dc.n_layers; ++l) {
+                for (int kv = 0; kv < 2; ++kv) {
+                    const uint8_t* src = base + static_cast<size_t>(2 * l + kv) * seg_bytes;
+                    __half* dst = (kv == 0 ? dw.df_stage_k[static_cast<size_t>(l)]
+                                           : dw.df_stage_v[static_cast<size_t>(l)]) +
+                                  static_cast<size_t>(up.slot) * slot_stage_elems;
+                    GLIMMER_CUDA_CHECK(cudaMemcpy2DAsync(
+                        dst, seg_bytes, src, row_bytes, seg_bytes,
+                        static_cast<size_t>(up.n), cudaMemcpyHostToDevice, dw.stream));
+                }
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+    }
+
     void ingest_draft_taps_batch(const std::vector<DfIngestRow>& items) {
         if (!model.df_cfg.enabled || items.empty()) return;
         const auto& dc = model.df_cfg;
@@ -8844,6 +9205,8 @@ struct GlimmerEngine::Impl {
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(dc.head_dim));
         const size_t slot_elems = static_cast<size_t>(draft_kv_alloc_cap) *
                                   static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim);
+        const size_t stage_slot_elems = static_cast<size_t>(kDraftStageRows) *
+                                        static_cast<size_t>(kvdim);
         auto& w = ws[model.draft_device];
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
 
@@ -8956,11 +9319,24 @@ struct GlimmerEngine::Impl {
                 if (use_kv_split && w.kv_part_o != nullptr &&
                     dc.n_head == 32 && dc.n_kv == 8 && dc.head_dim == 128 && M <= kMaxDraft) {
                     const int df_tc_splits = (w.sm_count >= 120) ? 16 : 8;
+                    const __half* stage_k = nullptr;
+                    const __half* stage_v = nullptr;
+                    int stage_n = 0;
+                    if (draft_archive_enabled && l < static_cast<int>(w.df_stage_k.size())) {
+                        stage_n = batch_slots_state[static_cast<size_t>(sl)].staged_count;
+                        if (stage_n > 0) {
+                            stage_k = w.df_stage_k[static_cast<size_t>(l)] +
+                                      static_cast<size_t>(sl) * stage_slot_elems;
+                            stage_v = w.df_stage_v[static_cast<size_t>(l)] +
+                                      static_cast<size_t>(sl) * stage_slot_elems;
+                        }
+                    }
                     if (fatc::available(w.sm_major, w.sm_minor) &&
                         fatc::launch_dflash_gqa4_splitk_tc(
                             qs, ck, cv, w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.df_slot_len + sl, M, dc.n_head, dc.n_kv, dc.head_dim,
-                            dsw, dcap, attn_scale, df_tc_splits, w.sm_major, w.stream, 0, w.df_d_min_pos)) {
+                            dsw, dcap, attn_scale, df_tc_splits, w.sm_major, w.stream, 0, w.df_d_min_pos,
+                            stage_k, stage_v, stage_n)) {
                         kernels::launch_gqa_split_reduce(
                             w.kv_part_o, w.kv_part_m, w.kv_part_l, os,
                             M, dc.n_head, dc.head_dim, df_tc_splits, df_tc_splits, w.stream);
@@ -10412,6 +10788,13 @@ struct GlimmerEngine::Impl {
         st.draft_ready = false;
         st.draft_valid_lo = 0;
         st.bounds_done_pages = 0;
+        if (use_batch_dflash) {
+            st.draft_archive.reset();
+            st.staged_hash = 0;
+            st.staged_count = 0;
+            st.staged_anchor = -1;
+            st.stage_attempted = false;
+        }
         if (slot == 0) invalidate_cache();
 
         // Solo C1 fallback when paged_batch_active == false (parallel_slots == 1).
@@ -10522,6 +10905,17 @@ struct GlimmerEngine::Impl {
                         copy_slot_draft_cache(best_src_slot, slot);
                         draft_lo_after = batch_slots_state[static_cast<size_t>(best_src_slot)].draft_valid_lo;
                     }
+                    if (draft_archive_enabled) {
+                        const auto& src_ar = batch_slots_state[static_cast<size_t>(best_src_slot)].draft_archive;
+                        if (src_ar) {
+                            if (src_ar->any_at_or_after(reused)) {
+                                st.draft_archive = std::make_shared<DraftArchive>(*src_ar);
+                                st.draft_archive->erase_from(reused);
+                            } else {
+                                st.draft_archive = src_ar;
+                            }
+                        }
+                    }
                 }
                 out_reused_tokens = reused;
             } else {
@@ -10548,8 +10942,10 @@ struct GlimmerEngine::Impl {
             const bool interleave_now = (on_prefill_chunk && batch_active_count_impl() > 0);
             const int step_cap = interleave_now ? std::min(batch_prefill_chunk, 256) : batch_prefill_chunk;
             const int chunk = std::min(step_cap, prefix_end - off);
-            const bool capture_taps = use_batch_dflash &&
+            const bool in_draft_window = use_batch_dflash &&
                 (static_cast<int64_t>(off) + chunk > tap_start_pos);
+            const bool capture_taps = use_batch_dflash &&
+                (in_draft_window || draft_archive_enabled);
             if (!forward_paged_tokens_slot(slot, prompt_ids.data() + off, chunk, off, LogitMode::None, capture_taps, out_err)) {
                 kv_pool.release_from(slot, 0, batch_fence);
                 sync_all_devices();
@@ -10562,9 +10958,12 @@ struct GlimmerEngine::Impl {
                 st.draft_valid_lo = 0;
                 return false;
             }
-            if (capture_taps) {
+            if (in_draft_window) {
                 ingest_draft_taps_slot(slot, 0, chunk, off);
                 draft_lo_after = std::min<int64_t>(draft_lo_after, off);
+            }
+            if (draft_archive_enabled) {
+                ingest_draft_archive_samples_slot(slot, 0, chunk, off);
             }
             off += chunk;
             if (interleave_now && off < prefix_end) {
@@ -10589,6 +10988,9 @@ struct GlimmerEngine::Impl {
             if (capture_last_taps) {
                 ingest_draft_taps_slot(slot, 0, 1, n_prompt - 1);
                 draft_lo_after = std::min<int64_t>(draft_lo_after, static_cast<int64_t>(n_prompt - 1));
+            }
+            if (draft_archive_enabled) {
+                ingest_draft_archive_samples_slot(slot, 0, 1, n_prompt - 1);
             }
         }
         if (use_batch_dflash) {
@@ -10967,6 +11369,17 @@ struct GlimmerEngine::Impl {
             fwd_rows = B_run;
             run_body();
         }
+        if (draft_archive_enabled && sparse_ready) {
+            auto& dw = ws[model.draft_device];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
+            const size_t npages = static_cast<size_t>(parallel_slots) * static_cast<size_t>(max_pages_per_slot);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_sparse_pages.get(), dw.sparse_pages,
+                                               npages * sizeof(int32_t), cudaMemcpyDeviceToHost, dw.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_sparse_counts.get(), dw.sparse_counts,
+                                               static_cast<size_t>(parallel_slots) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, dw.stream));
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        }
 
         // 3. Harvest row tokens.
         std::vector<int32_t> row_toks(static_cast<size_t>(B_run), 0);
@@ -11214,6 +11627,11 @@ struct GlimmerEngine::Impl {
             for (int j = 0; j < accepted; ++j) committed.push_back(p.toks[static_cast<size_t>(j + 1)]);
             committed.push_back(final_tok);
             const int commit_n = accepted + 1;
+            if (bdf_prof) {
+                bdf_prof_committed += commit_n;
+                bdf_prof_accepted += accepted;
+                if (p.from_dflash && p.n_rows > 1) bdf_prof_offered += p.n_rows - 1;
+            }
 
             const int old_pos = st.pos;
             if (use_batch_dflash) {
@@ -11281,6 +11699,7 @@ struct GlimmerEngine::Impl {
                 bdf_prof_ingest_s += now_sec() - ti0;
             }
         }
+        if (draft_archive_enabled && sparse_ready) bdf_stage_draft_history();
         return true;
     }
 
@@ -11298,6 +11717,12 @@ struct GlimmerEngine::Impl {
         bdf_prof_target_s = 0.0;
         bdf_prof_ingest_s = 0.0;
         bdf_prof_steps = 0;
+        bdf_prof_committed = 0;
+        bdf_prof_offered = 0;
+        bdf_prof_accepted = 0;
+        bdf_prof_stage_sel = 0;
+        bdf_prof_stage_up = 0;
+        bdf_prof_stage_rows = 0;
 
         const int C = static_cast<int>(prompts.size());
         if (C < 1 || C > parallel_slots || max_tokens < 1) return false;
@@ -11308,14 +11733,22 @@ struct GlimmerEngine::Impl {
         }
 
         out_generations.resize(static_cast<size_t>(C));
+        static const bool bench_distinct_seeds = []() {
+            const char* e = std::getenv("GLIMMER_BENCH_SEEDS");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
         const double t_pp0 = now_sec();
         for (int s = 0; s < C; ++s) {
+            SampleOptions slot_opts = opts;
+            if (bench_distinct_seeds) {
+                slot_opts.seed = (opts.seed ? opts.seed : 42ULL) + 1000003ULL * static_cast<uint64_t>(s + 1);
+            }
             int32_t first_tok = 0;
             bool done = false;
             double pms = 0.0;
             int reused = 0;
             std::string err;
-            if (!batch_admit_impl(s, prompts[static_cast<size_t>(s)], max_tokens, opts,
+            if (!batch_admit_impl(s, prompts[static_cast<size_t>(s)], max_tokens, slot_opts,
                                   first_tok, done, pms, reused, err)) {
                 std::fprintf(stderr, "[glimmer] run_batch_benchmark admit slot %d failed: %s\n", s, err.c_str());
                 for (int k = 0; k < s; ++k) batch_cancel_impl(k);
@@ -11355,11 +11788,23 @@ struct GlimmerEngine::Impl {
         if (bdf_prof_steps > 0) {
             const double n = static_cast<double>(bdf_prof_steps);
             std::fprintf(stderr,
-                         "[bdf-profile] steps=%lld avg_draft=%.2fms avg_target=%.2fms avg_ingest=%.2fms\n",
+                         "[bdf-profile] steps=%lld avg_draft=%.2fms avg_target=%.2fms avg_ingest=%.2fms "
+                         "tokens/step=%.2f accept=%.3f (acc=%lld offered=%lld committed=%lld) "
+                         "stage_sel=%lld stage_up=%lld stage_rows=%lld\n",
                          static_cast<long long>(bdf_prof_steps),
                          bdf_prof_draft_s * 1000.0 / n,
                          bdf_prof_target_s * 1000.0 / n,
-                         bdf_prof_ingest_s * 1000.0 / n);
+                         bdf_prof_ingest_s * 1000.0 / n,
+                         static_cast<double>(bdf_prof_committed) / n,
+                         bdf_prof_offered > 0
+                             ? static_cast<double>(bdf_prof_accepted) / static_cast<double>(bdf_prof_offered)
+                             : 0.0,
+                         static_cast<long long>(bdf_prof_accepted),
+                         static_cast<long long>(bdf_prof_offered),
+                         static_cast<long long>(bdf_prof_committed),
+                         static_cast<long long>(bdf_prof_stage_sel),
+                         static_cast<long long>(bdf_prof_stage_up),
+                         static_cast<long long>(bdf_prof_stage_rows));
         }
         for (int s = 0; s < C; ++s) {
             if (batch_slots_state[static_cast<size_t>(s)].active) batch_cancel_impl(s);
