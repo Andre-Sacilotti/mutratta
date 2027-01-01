@@ -90,7 +90,8 @@ Selection geometry is passed as scalars for prefill (no per-block scan of 256 ro
 |---|---:|---:|---|
 | 32k natural M4 temp0 64 tok | 64.14 s | 61.58 s | 64/64 greedy ids identical to dense-prefill baseline |
 | 32k retrieval M4 temp0 16 tok | 62.80 s | 63.34 s | `739184`, 16/16 ids identical; 225.8 tok/s |
-| 128k natural M4 temp0 64 tok | 327.55 s | 270.44 s (-17.4%) | 64/64 greedy ids identical; target 46.4 ms; 270.4 tok/s |
+| 128k natural M4 temp0 64 tok | 326.50 s; dense target 55.8 ms; 232.1 tok/s | 270.44 s (-17.2% prefill); target 46.4 ms; 270.4 tok/s | **64/64 greedy ids identical** dense vs sparse |
+| 64k natural M4 temp0 64 tok | 141.19 s; dense decode 49.15 ms; 258.0 tok/s | 141.45 s sparse decode 47.7 ms | **64/64 greedy ids identical** dense vs sparse |
 | 512k natural M4 temp0 64 tok (511,680 prompt) | n/a | 1075.36 s | prefill sparse; **target 52.7 ms, draft 10.7 ms, agg 242.7 tok/s** (60.7/slot, p95 66.7 ms); 3 small shadow evictions (~222 MiB net) on dev0 |
 
 ### Direct engine results (no clock cap, C4, 4 slots)
