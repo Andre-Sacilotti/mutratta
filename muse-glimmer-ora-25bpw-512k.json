@@ -18,7 +18,7 @@
     "--prefill-chunk",
     "256",
     "--draft-k",
-    "7"
+    "4"
   ],
   "cwd": "/home/andre/strata/wt/strata-glimmer-ora",
   "tokenizer": "/home/andre/strata/models/Muse-Glimmer-1.5-30B-Ora-GGUF/tokenizer",
@@ -42,11 +42,12 @@
   ],
   "log": "/home/andre/.local/state/orquestrator/logs/muse-glimmer-ora-25bpw.log",
   "env": {
-    "GLIMMER_SPEC_MODE": "ze",
+    "GLIMMER_SPEC_MODE": "reject",
     "GLIMMER_BATCH_DFLASH": "1",
-    "GLIMMER_DF_M": "8",
+    "GLIMMER_DF_M": "4",
     "GLIMMER_AR_FP16": "1",
     "GLIMMER_SUFFIX": "0",
-    "GLIMMER_SPARSE_MIN_TOKENS": "24576"
+    "GLIMMER_SPARSE_MIN_TOKENS": "24576",
+    "GLIMMER_DRAFT_Q_TEMP": "1.5"
   }
 }

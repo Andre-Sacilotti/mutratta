@@ -103,7 +103,8 @@ Selection geometry is passed as scalars for prefill (no per-block scan of 256 ro
 | 32k retrieval needle @9k, M4 sparse, temp 0 | 64.2 s | 45.4 ms | 10.3 ms | 210.4 (16 tok) | dense & sparse both answer `739184`, 16/16 ids identical |
 | 64k natural, M4 sparse, temp 0, 64 tok | 141.5 s | 47.7 ms | 10.5 ms | 263.7 | sparse target flat vs 32k |
 | 64k natural, M8 sparse, temp 1, 64 tok | 139.9 s | 65.3 ms | 16.5 ms | 374.0 | grouped M=8, full acceptance on this prompt |
-| 128k natural, M4 sparse, temp 0, 64 tok | 327.5 s | 46.7 ms | 10.6 ms | 267.5 | sparse target still ~47 ms at 128k |
+| 128k natural, M4 sparse, temp 0, 64 tok | 270.4 s sparse prefill | 46.4 ms | 10.4 ms | 270.4 | sparse target ~46 ms at 128k; 64/64 ids vs dense |
+| 64k unique uniq_65536, M4 reject sp=0, temp 1, 128 tok | 133.5 s sparse prefill | 48.2 ms | 10.8 ms | 205.2 | rejection sampling; 41 rounds |
 
 The sparse kernel's `target` stays ~47 ms from 32k to 128k (dense grew linearly); outputs match dense on greedy
 natural text at 32k (64/64) and needle retrieval at 32k (16/16). 128k was measured with M4 temp0 only; no 128k dense
@@ -116,13 +117,17 @@ comparison or 512k cold prefill was run.
 | short chat arxiv snippet | 2,131 | M8 ZE | 72.8-77.0 | **303.2** |
 | repeated sentence, short | 1,782 | M8 ZE | 35.2-38.2 | 145.2 |
 | prose/arxiv+cgu, long | 67,564 | M8 ZE sparse | 22.3-28.3 | 97.3 |
+| prose/arxiv+cgu, long | 67,564 | **M4 reject** QT1.5 sparse (sparse prefill 165 s) | 26.6-37.8 | **127.9** |
 | repeated sentence, 54,705 tok | 54,705 | M8 ZE dense (<65k threshold) | 24.6-27.5 | 104.1 |
 | repeated abstract, long | 63,852 | M8 ZE dense (<65k threshold) | 20.1-21.5 | 83.0 |
 | repeated abstract, long, temp 0 | 63,852 | M8 ZE dense (<65k threshold) | 19.9-24.3 | 90.7 |
 
 **Blocker / not yet met:** direct engine hits **242.7 tok/s aggregate at 512k configured context (511,680 prompt,
-temp 0, 4 slots)** with sparse prefill+decode, but the orchestrator cap-1500 MHz long-chat case is still below target on
-arbitrary long prompts (acceptance-limited, see table above). The ~240 tok/s aggregate target at 512k is not demonstrated
+temp 0, 4 slots)** with sparse prefill+decode, and sparse quality matches dense greedily at 32k/64k/128k (64/64 ids)
+and retrieval at 32k (739184, 16/16). The orchestrator cap-1500 MHz long-chat case is still below target on arbitrary
+long prompts (acceptance-limited, see table above; M4 rejection + sparse prefill raised 67.5k long-chat from 97 to
+127.9 tok/s aggregate). Model JSON defaults to M4 rejection (QT1.5) + sparse min 24576 as the best long-context config;
+short chat M8 ZE reached 303.2 tok/s aggregate under the same cap. The ~240 tok/s aggregate target at 512k is not demonstrated
 on arbitrary long chat prompts or under the orchestrator cap. The throughput collapse at ~64k + long chat prompts is acceptance, not sparse attention: target/draft
 step times stay ~47-65 ms and sparse target is flat, but DFlash only attends to its last 2,048-token draft KV window
 while the target attends 24k selected history, so agreement collapses on long prose/chat outputs (e.g., ~2-3 tokens
