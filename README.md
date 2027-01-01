@@ -40,6 +40,30 @@ single-slot lookahead path (`suffix=1`) while the production MUTRATTA profile fi
 4-slot batcher.  Overall the single-session averages are within noise of each other.  MUTRATTA's larger gain
 is on its intended workload: **4 concurrent sessions** (next section).
 
+### 4 concurrent sessions: MUTRATTA vs stock Strata default
+
+Four simultaneous requests (one per slot), 256 output tokens each, same four prompts, temp 1, xhigh.
+MUTRATTA runs its production `--parallel 4` batched TP2 engine (`mutratta/bench/results/mutratta_4s.jsonl`,
+2 reps per prompt); stock Strata is the unmodified upstream `0ad1f3d24` default 2-GPU config
+(`--parallel 1 --gpus 2 --tp 1`, 1 rep, `strata_4s.jsonl`).  Aggregate is total decoded tokens over the
+concurrent window; slot is mean per-request decode tok/s.
+
+| engine | code | code_debug | prose_explain | prose_essay | all |
+|---|---:|---:|---:|---:|---:|
+| **MUTRATTA aggregate** | **236.2** | **305.9** | **210.7** | **221.8** | **243.6** |
+| **MUTRATTA slot** | 63.2 | 83.2 | 58.5 | 58.6 | 65.9 |
+| Strata default aggregate | 54.3 | 74.4 | 44.8 | 44.3 | 54.4 |
+| Strata default slot | 55.1 | 76.0 | 45.3 | 44.8 | 55.3 |
+| aggregate gain | +4.35x | +4.11x | +4.71x | +5.01x | **+4.48x** |
+
+Stock Strata's default 2-GPU build **does not support 4 concurrent slots**: its engine refuses
+`--parallel > 1` with `--gpus 2` (`Multi-request continuous batching (--parallel > 1) requires --gpus 1`),
+so its OpenAI server serializes the four requests one at a time.  The stock rows above show that behaviour:
+the 2nd-4th sessions wait 3.7-17.6 s for the engine (TTFT) and aggregate throughput stays near one session
+(~54 tok/s), while MUTRATTA starts all four slots together (TTFT 0.5-0.8 s) and reaches **243.6 tok/s**
+aggregate.  Stock was not modified for this test; the `--gpus 1 --parallel 4` path it advertises in code is
+not the default 2-GPU setup and was not used.
+
 ### 4-session long-context profile
 
 `coding_64k.ids` (60,214 tokens), temp=1, 4 slots, `--max-tokens 512`, production config:

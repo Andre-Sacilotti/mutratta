@@ -7,12 +7,13 @@ OpenAI-compatible server, so the same harness measures MUTRATTA and the stock St
 |---|---|
 | `prompts.json` | four short coding/prose prompts (code, code_debug, prose_explain, prose_essay) |
 | `bench.py` | streaming decode/prefill speed of one session (`/v1/chat/completions`), temp 1 / top_p 0.95 / top_k 64 |
+| `bench_concurrent.py` | N simultaneous sessions (default 4): mean slot tok/s, aggregate tok/s over the concurrent window, queue/TTFT behaviour |
 | `summarize.py` | markdown summary (mean / median per kind) from `bench.py` JSONL files |
 | `stock-strata.json` | run config for the stock upstream Strata binary (parent commit `0ad1f3d24`) on the same GGUF/drafter |
 | `kl/build_set.py` | builds `kl/set.json`: 4 prompts, 128 forced continuation tokens each, rendered with the model chat template |
 | `kl/score_engine.py` | runs one engine config in `--jobs` teacher-forcing mode and writes its top-64 log-probabilities (`*.tf.bin`) |
 | `kl/kl_table.py` | KL(reference ‖ arm) and top-1 agreement over the reference's top-20 tokens |
-| `results/` | raw `bench.py` JSONL files and KL outputs saved for the README tables |
+| `results/` | raw `bench.py` JSONL files, `mutratta_4s.jsonl` / `strata_4s.jsonl` four-session runs, and KL outputs |
 
 ## Commands used
 
@@ -33,6 +34,17 @@ python3 mutratta/bench/bench.py http://127.0.0.1:18125 --label MUTRATTA \
 python3 mutratta/bench/bench.py http://127.0.0.1:18126 --label Strata \
   --model muse-glimmer-1.5-30b-ora-25bpw-stock --reps 2 --max 256 --out mutratta/bench/results/strata.jsonl
 python3 mutratta/bench/summarize.py MUTRATTA=mutratta/bench/results/mutratta.jsonl Strata=mutratta/bench/results/strata.jsonl
+```
+
+Four concurrent sessions (same production config on MUTRATTA; stock Strata default `--parallel 1 --gpus 2 --tp 1` serializes the requests because its engine only enables `--parallel > 1` with `--gpus 1`):
+
+```bash
+python3 mutratta/bench/bench_concurrent.py http://127.0.0.1:18125 --label MUTRATTA \
+  --model muse-glimmer-1.5-30b-ora-25bpw --sessions 4 --reps 2 --max 256 --warmup \
+  --out mutratta/bench/results/mutratta_4s.jsonl
+python3 mutratta/bench/bench_concurrent.py http://127.0.0.1:18126 --label Strata-default \
+  --model muse-glimmer-1.5-30b-ora-25bpw-stock --sessions 4 --reps 1 --max 256 \
+  --out mutratta/bench/results/strata_4s.jsonl
 ```
 
 Teacher-forced KL divergence (`--jobs` mode; each engine loads the same model and scores exactly the same ids):

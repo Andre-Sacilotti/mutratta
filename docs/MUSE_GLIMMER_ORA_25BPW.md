@@ -246,3 +246,23 @@ mode (top-64 logits + full-vocab LSE), compared over the reference's top-20 toke
 This is effectively lossless on these weights (mean KL 2.2e-4).  The set uses short prompts, so the sparse
 selector is off; sparse-vs-dense greedy checks above cover the long-context path.  Raw outputs:
 `mutratta/bench/results/kl/summary.txt` and `mutratta/bench/results/kl/{mutratta,strata}/*.tf.bin`.
+
+
+### Four concurrent sessions (2027-01-01, coding/prose prompts, 256 tok)
+
+Using `mutratta/bench/bench_concurrent.py` on the same four prompts (code, code_debug, prose_explain,
+prose_essay), temp 1, xhigh, 256 output tokens per session, 4 simultaneous requests:
+
+| engine (4 clients) | code | code_debug | prose_explain | prose_essay | all |
+|---|---:|---:|---:|---:|---:|
+| MUTRATTA aggregate tok/s (2 reps) | 236.2 | 305.9 | 210.7 | 221.8 | **243.6** |
+| MUTRATTA per-slot tok/s | 63.2 | 83.2 | 58.5 | 58.6 | 65.9 |
+| Stock Strata `0ad1f3d24` default aggregate | 54.3 | 74.4 | 44.8 | 44.3 | 54.4 |
+| Stock Strata default per-slot | 55.1 | 76.0 | 45.3 | 44.8 | 55.3 |
+
+Stock upstream 0ad1f3d24 rejects `--parallel > 1` together with `--gpus 2` ("Multi-request continuous
+batching (--parallel > 1) requires --gpus 1"), so its default 2-GPU server serialized the four requests
+(queue waits/TTFT 3.7-17.6 s for sessions 2-4) and stayed around single-session aggregate throughput (~54
+tok/s).  MUTRATTA's production 4-slot TP2 batcher runs all four concurrently (TTFT 0.5-0.8 s), a **4.48x
+aggregate gain** on this test, with per-slot speed also slightly higher (65.9 vs 55.3 tok/s mean).  Stock
+was not modified; raw rows: `mutratta/bench/results/{mutratta_4s,strata_4s}.jsonl`.
