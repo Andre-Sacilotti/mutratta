@@ -127,3 +127,7 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# run configs with this machine's paths, written by mutratta/make_config.py
+/muse-glimmer-ora-25bpw-512k.json
+/mutratta/bench/stock-strata.json

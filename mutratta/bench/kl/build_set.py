@@ -134,7 +134,7 @@ def load_tokenizer(model_dir: Path):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--models", default="/home/andre/strata/models/Muse-Glimmer-1.5-30B-Ora-GGUF")
+    ap.add_argument("--models", default=str(HERE.parents[2] / "models" / "Muse-Glimmer-1.5-30B-Ora-GGUF"))
     ap.add_argument("--prompts", default=str(HERE.parent / "prompts.json"))
     ap.add_argument("--out", default=str(HERE / "set.json"))
     ap.add_argument("--tf", type=int, default=128)

@@ -1,10 +1,10 @@
 {
-  "exe": "/home/andre/strata/wt/mutratta-stock/build-glimmer/strata-glimmer",
+  "exe": "/path/to/mutratta-stock/build-glimmer/strata-glimmer",
   "args": [
     "--model",
-    "/home/andre/strata/models/Muse-Glimmer-1.5-30B-Ora-GGUF/Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf",
+    "/path/to/Muse-Glimmer-1.5-30B-Ora-GGUF/Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf",
     "--draft",
-    "/home/andre/strata/models/Muse-Glimmer-1.5-30B-Ora-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "/path/to/Muse-Glimmer-1.5-30B-Ora-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
     "--ctx",
     "512000",
     "--parallel",
@@ -20,8 +20,8 @@
     "--draft-k",
     "4"
   ],
-  "cwd": "/home/andre/strata/wt/mutratta-stock",
-  "tokenizer": "/home/andre/strata/models/Muse-Glimmer-1.5-30B-Ora-GGUF/tokenizer",
+  "cwd": "/path/to/mutratta-stock",
+  "tokenizer": "/path/to/Muse-Glimmer-1.5-30B-Ora-GGUF/tokenizer",
   "model_name": "muse-glimmer-1.5-30b-ora-25bpw-stock",
   "arch": "muse-glimmer",
   "family": "glimmer",
@@ -40,5 +40,5 @@
     "/usr/local/cuda-12.2/lib64",
     "/usr/local/cuda-12.2/targets/x86_64-linux/lib"
   ],
-  "log": "/home/andre/.local/state/orquestrator/logs/mutratta-stock.log"
+  "log": "/path/to/mutratta/logs/mutratta-stock.log"
 }

@@ -28,6 +28,8 @@ REQUIRED = [r"third_party[/\\]llama\.cpp", r":\?[^}]*llama\.cpp", r"set STRATA_G
 class NoLlamaDownload(unittest.TestCase):
     def test_no_script_dockerfile_or_workflow_fetches_or_requires_a_llama_cpp_tree(self):
         for rel in SCRIPTS:
+            if rel.startswith(".github/") and not (ROOT.parent / rel).is_file():
+                continue                                      # this fork carries no CI workflows
             text = (ROOT.parent / rel).read_text(encoding="utf-8", errors="replace")
             for pat in FETCH + REQUIRED:
                 self.assertIsNone(re.search(pat, text), f"{rel} still matches /{pat}/")

@@ -12,6 +12,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[3]
 CMAKE = REPO / "engine" / "src" / "hy4flash" / "run" / "CMakeLists.txt"
 HAND_BUILDS = [REPO / ".github" / "workflows" / "intel-runner.yml", REPO / "tools" / "hy4" / "build_hy4_hip_linux.sh", REPO / "engine" / "src" / "hy4flash" / "sycl" / "CMakeLists.txt"]
+HAND_BUILDS = [p for p in HAND_BUILDS if p.is_file() or ".github" not in p.parts]      # this fork carries no CI workflows
 # the two that carry the engine-side files (reader, codecs) are compiled by their own lines; what matters is the hy4flash/run host sources
 HOST_SOURCES_OF_THE_TARGET = re.compile(r"add_executable\(strata-hy4 ([^)]*)\)", re.S)
 

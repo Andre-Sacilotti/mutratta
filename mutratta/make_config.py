@@ -13,8 +13,8 @@ import json
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-DEFAULT_MODELS = Path("/home/andre/strata/models/Muse-Glimmer-1.5-30B-Ora-GGUF")
-DEFAULT_STOCK_EXE = Path("/home/andre/strata/wt/mutratta-stock/build-glimmer/strata-glimmer")
+DEFAULT_MODELS = REPO / "models" / "Muse-Glimmer-1.5-30B-Ora-GGUF"
+DEFAULT_STOCK_EXE = REPO.parent / "mutratta-stock" / "build-glimmer" / "strata-glimmer"
 
 # Best measured config on 2x RTX 3060 (sm_86): TP=2, 4 paged slots, lazy VMM q4_1 global KV,
 # batched DFlash-2 M=4, exact rejection sampling calibrated at QT=1.2 / DOT=0, sparse attention >=24576.
@@ -70,7 +70,7 @@ def main() -> None:
         env = dict(MUTRATTA_ENV)
         name = "muse-glimmer-1.5-30b-ora-25bpw"
         port = a.port
-        log = a.log or "/home/andre/.local/state/orquestrator/logs/mutratta-muse-glimmer.log"
+        log = a.log or str(REPO / "logs" / "mutratta-muse-glimmer.log")
         cwd = str(REPO)
     else:
         exe = Path(a.exe) if a.exe else DEFAULT_STOCK_EXE
@@ -89,8 +89,8 @@ def main() -> None:
         env = {}
         name = "muse-glimmer-1.5-30b-ora-25bpw-stock"
         port = a.port + 1
-        log = a.log or "/home/andre/.local/state/orquestrator/logs/mutratta-stock.log"
-        cwd = "/home/andre/strata/wt/mutratta-stock"
+        log = a.log or str(REPO / "logs" / "mutratta-stock.log")
+        cwd = str(exe.resolve().parent.parent)
 
     cfg = {
         "exe": str(exe),
@@ -110,6 +110,7 @@ def main() -> None:
     if env:
         cfg["env"] = env
 
+    Path(log).expanduser().parent.mkdir(parents=True, exist_ok=True)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(cfg, indent=2) + "\n")

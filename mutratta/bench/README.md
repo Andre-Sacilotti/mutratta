@@ -9,7 +9,7 @@ OpenAI-compatible server, so the same harness measures MUTRATTA and the stock St
 | `bench.py` | streaming decode/prefill speed of one session (`/v1/chat/completions`), temp 1 / top_p 0.95 / top_k 64 |
 | `bench_concurrent.py` | N simultaneous sessions (default 4): mean slot tok/s, aggregate tok/s over the concurrent window, queue/TTFT behaviour |
 | `summarize.py` | markdown summary (mean / median per kind) from `bench.py` JSONL files |
-| `stock-strata.json` | run config for the stock upstream Strata binary (parent commit `0ad1f3d24`) on the same GGUF/drafter |
+| `stock-strata.example.json` | run config for the stock upstream Strata binary (upstream `0ad1f3d24`, `2aeb01768` in this repository) on the same GGUF/drafter |
 | `kl/build_set.py` | builds `kl/set.json`: 4 prompts, 128 forced continuation tokens each, rendered with the model chat template |
 | `kl/score_engine.py` | runs one engine config in `--jobs` teacher-forcing mode and writes its top-64 log-probabilities (`*.tf.bin`) |
 | `kl/kl_table.py` | KL(reference ‖ arm) and top-1 agreement over the reference's top-20 tokens |
@@ -17,12 +17,13 @@ OpenAI-compatible server, so the same harness measures MUTRATTA and the stock St
 
 ## Commands used
 
-Start one server at a time on port 18125 (MUTRATTA) or 18126 (stock Strata):
+Write both run configs with `mutratta/make_config.py` (see the main README), then start one server at a time on port
+18125 (MUTRATTA) or 18126 (stock Strata):
 
 ```bash
-/home/andre/anaconda3/bin/python3 terminal/serve/server.py --engine strata \
+python3 terminal/serve/server.py --engine strata \
   --config muse-glimmer-ora-25bpw-512k.json --host 127.0.0.1 --port 18125 --no-api-key --fit-max-tokens
-/home/andre/anaconda3/bin/python3 terminal/serve/server.py --engine strata \
+python3 terminal/serve/server.py --engine strata \
   --config mutratta/bench/stock-strata.json --host 127.0.0.1 --port 18126 --no-api-key --fit-max-tokens
 ```
 
