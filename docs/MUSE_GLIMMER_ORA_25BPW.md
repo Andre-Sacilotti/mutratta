@@ -122,20 +122,17 @@ comparison or 512k cold prefill was run.
 | repeated abstract, long | 63,852 | M8 ZE dense (<65k threshold) | 20.1-21.5 | 83.0 |
 | repeated abstract, long, temp 0 | 63,852 | M8 ZE dense (<65k threshold) | 19.9-24.3 | 90.7 |
 
-**Blocker / not yet met:** direct engine hits **242.7 tok/s aggregate at 512k configured context (511,680 prompt,
-temp 0, 4 slots)** with sparse prefill+decode, and sparse quality matches dense greedily at 32k/64k/128k (64/64 ids)
-and retrieval at 32k (739184, 16/16). The orchestrator cap-1500 MHz long-chat case is still below target on arbitrary
-long prompts (acceptance-limited, see table above; M4 rejection + sparse prefill raised 67.5k long-chat from 97 to
-127.9 tok/s aggregate). Model JSON defaults to M4 rejection (QT1.5) + sparse min 24576 as the best long-context config;
-short chat M8 ZE reached 303.2 tok/s aggregate under the same cap. The ~240 tok/s aggregate target at 512k is not demonstrated
-on arbitrary long chat prompts or under the orchestrator cap. The throughput collapse at ~64k + long chat prompts is acceptance, not sparse attention: target/draft
-step times stay ~47-65 ms and sparse target is flat, but DFlash only attends to its last 2,048-token draft KV window
-while the target attends 24k selected history, so agreement collapses on long prose/chat outputs (e.g., ~2-3 tokens
-committed per speculative round vs ~8 on short prompts). Rejection sampling with DFlash candidate scores did not fix
-this (candidate scores are ranking scores, not calibrated draft probabilities; uniform/softmax mixtures were worse).
-A 512k cold prefill was not run yet: measured prefill scaling is ~1.9 ms/token linear + quadratic global attention
-(~32 min dense for 512k), which needs sparse prefill or draft-history compression (HiDraft-style) before 512k tests
-are practical. Experimental `GLIMMER_DRAFT_SW_WIN=8192` hurt (draft trained with 2048 window).
+**Status / blocker:** sparse prefill+decode reaches ~240+ tok/s aggregate directly at 512k configured context
+(511,680 prompt, temp 0, 4 slots: 242.7 tok/s, target 52.7 ms), and sparse quality matches dense greedy at
+32k/64k/128k (64/64 ids) and retrieval at 32k (`739184`, 16/16). M4 rejection sampling improved long-context temp1
+(64k unique direct: **205.2 tok/s** vs M8 ZE 149.4; M8 reject 179.8), and sparse prefill cut 128k prefill from
+326.5 s to 270.4 s. Under the orchestrator cap 1500 MHz at long chat (67,564 tokens) M4 reject + sparse prefill gives
+**127.9 tok/s aggregate** (vs 97.3 M8 ZE), still far from the ~240 goal. Remaining blocker is draft acceptance on long
+contexts: DFlash only attends its 2,048-token draft KV window while target uses 24k sparse history; contiguous draft
+window extension (2,304/2,560/8,192) degraded acceptance (draft trained at 2,048). Candidate score rejection is valid
+but limited by poorly calibrated DFlash ranking scores. Next needed: HiDraft-style archived evidence rows (sample
+1/16 positions, stage <=256 selected old draft KV rows) or a candidate tree, plus sparse/dense validation at 512k
+itself (dense 512k prefill would cost ~32 min; sparse prefill was 1075 s).
 
 ## Notes / limits
 
