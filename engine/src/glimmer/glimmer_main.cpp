@@ -1499,6 +1499,15 @@ int run_bench_batch_mode(GlimmerEngine& engine, int C,
         std::cerr << "FAIL run_batch_benchmark returned false for C=" << C << "\n";
         return 1;
     }
+    if (const char* dump = std::getenv("GLIMMER_BENCH_DUMP")) {
+        if (std::atoi(dump) != 0) {
+            for (size_t i = 0; i < out_gens.size(); ++i) {
+                std::fprintf(stderr, "[bench-gen] slot=%zu n=%zu ids=", i, out_gens[i].size());
+                for (int32_t id : out_gens[i]) std::fprintf(stderr, "%d,", id);
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
     bool all_identical = !out_gens.empty();
     for (size_t i = 1; i < out_gens.size(); ++i) {
         if (out_gens[i] != out_gens[0]) {

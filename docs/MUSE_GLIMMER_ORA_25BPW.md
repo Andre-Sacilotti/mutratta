@@ -54,6 +54,66 @@ Acceptance with ZE temp 1 is higher (~2.9 tokens/step/slot).
 
 Load time ~25.6 s; all 4 sessions completed with 128 generated tokens.
 
+## Long-context sparse attention + grouped M=8 DFlash (2027-01-01)
+
+Engine additions on top of commit `adbd751c1`:
+
+- Paged FlashAttention-2 prefill for TP=2 single-slot chunks (`launch_flash_prefill_paged_gqa16_tc`), plus env
+  `GLIMMER_NO_FLASH_PREFILL=1` fallback to the paged split-K kernel. Greedy output at 2k with flash prefill is
+  32/32 identical to the split-K prefill.
+- Adaptive sparse attention on the 13 global layers during paged decode:
+  - q4_1 per-page (64 tokens) per-dim `(lo, hi)` bounds (`203 MiB/GPU` at 4x512k pool), written only for completed
+    committed pages;
+  - top-K prefill-free page scoring against the current query, fallback dense full-page list when context fits in the
+    budget;
+  - default budget 384 pages = 24,576 tokens (sink 4,096 + recent 8,192 + 192 historical pages); envs
+    `GLIMMER_SPARSE`, `GLIMMER_SPARSE_TOKENS`, `GLIMMER_SPARSE_SINK_TOKENS`, `GLIMMER_SPARSE_RECENT_TOKENS`,
+    `GLIMMER_SPARSE_ALPHA`, `GLIMMER_SPARSE_RAW`, `GLIMMER_SPARSE_MIN_TOKENS`;
+  - selected-page multi-row TC split-K kernel reusing KV across speculative rows; model JSON sets
+    `GLIMMER_SPARSE_MIN_TOKENS=24576`.
+- Grouped multi-row attention for `M<=8` (`GLIMMER_DF_M=8`, `--draft-k 7`, two 4-row CTA groups per slot) and
+  split K/V loaders across 128 threads in the paged/sparse kernels.
+- Experimental lossless sampled speculation path `GLIMMER_SPEC_MODE=reject` (proposal sampling over DFlash candidates +
+  rejection sampling on target top-k normalized probabilities, optional `GLIMMER_DRAFT_Q_TEMP`,
+  `GLIMMER_DRAFT_Q_TOPK`, `GLIMMER_DRAFT_DOT_SCALE`). It is not the default; on 2k unique text M4 reject was
+  172-187 tok/s direct (vs 162 ZE) and depends strongly on candidate score calibration.
+
+### Direct engine results (no clock cap, C4, 4 slots)
+
+| prompt / cfg | prefill | target | draft | agg tok/s | notes |
+|---|---:|---:|---:|---:|---|
+| 2k natural, M4, temp 0 | 4.0 s | 38.9 ms | 10.1 ms | 308.0 | sparse off, 32/32 ids vs dense |
+| 32k natural, M4 sparse, temp 0, 64 tok | 62.7 s | 46.9 ms | 10.6 ms | 267.4 | dense run: 48.3 ms / 260.5 tok/s; **64/64 greedy ids identical** |
+| 32k retrieval needle @9k, M4 sparse, temp 0 | 64.2 s | 45.4 ms | 10.3 ms | 210.4 (16 tok) | dense & sparse both answer `739184`, 16/16 ids identical |
+| 64k natural, M4 sparse, temp 0, 64 tok | 141.5 s | 47.7 ms | 10.5 ms | 263.7 | sparse target flat vs 32k |
+| 64k natural, M8 sparse, temp 1, 64 tok | 139.9 s | 65.3 ms | 16.5 ms | 374.0 | grouped M=8, full acceptance on this prompt |
+| 128k natural, M4 sparse, temp 0, 64 tok | 327.5 s | 46.7 ms | 10.6 ms | 267.5 | sparse target still ~47 ms at 128k |
+
+The sparse kernel's `target` stays ~47 ms from 32k to 128k (dense grew linearly); outputs match dense on greedy
+natural text at 32k (64/64) and needle retrieval at 32k (16/16). 128k was measured with M4 temp0 only; no 128k dense
+comparison or 512k cold prefill was run.
+
+### Orchestrator (port 8080, clock cap 1500 MHz verified, `/tmp/opencode/bench_orq_file.py`, temp 1 unless noted)
+
+| prompt | prompt tokens | config | per-slot tok/s | aggregate tok/s |
+|---|---:|---|---:|---:|
+| short chat arxiv snippet | 2,131 | M8 ZE | 72.8-77.0 | **303.2** |
+| repeated sentence, short | 1,782 | M8 ZE | 35.2-38.2 | 145.2 |
+| prose/arxiv+cgu, long | 67,564 | M8 ZE sparse | 22.3-28.3 | 97.3 |
+| repeated sentence, 54,705 tok | 54,705 | M8 ZE dense (<65k threshold) | 24.6-27.5 | 104.1 |
+| repeated abstract, long | 63,852 | M8 ZE dense (<65k threshold) | 20.1-21.5 | 83.0 |
+| repeated abstract, long, temp 0 | 63,852 | M8 ZE dense (<65k threshold) | 19.9-24.3 | 90.7 |
+
+**Blocker / not yet met:** the ~240 tok/s aggregate long-context target at 512k is not demonstrated on arbitrary long
+chat prompts. The throughput collapse at ~64k + long chat prompts is acceptance, not sparse attention: target/draft
+step times stay ~47-65 ms and sparse target is flat, but DFlash only attends to its last 2,048-token draft KV window
+while the target attends 24k selected history, so agreement collapses on long prose/chat outputs (e.g., ~2-3 tokens
+committed per speculative round vs ~8 on short prompts). Rejection sampling with DFlash candidate scores did not fix
+this (candidate scores are ranking scores, not calibrated draft probabilities; uniform/softmax mixtures were worse).
+A 512k cold prefill was not run yet: measured prefill scaling is ~1.9 ms/token linear + quadratic global attention
+(~32 min dense for 512k), which needs sparse prefill or draft-history compression (HiDraft-style) before 512k tests
+are practical. Experimental `GLIMMER_DRAFT_SW_WIN=8192` hurt (draft trained with 2048 window).
+
 ## Notes / limits
 
 - Greedy output for C=1 DFlash is identical to the no-DFlash baseline. With C=4 the target verify batch is T=16

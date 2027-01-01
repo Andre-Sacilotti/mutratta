@@ -23,6 +23,23 @@ struct CpuDraftCand {
 };
 static_assert(sizeof(CpuDraftCand) == 8, "CpuDraftCand must match kernels::DraftCand (8 bytes)");
 
+struct DraftQ16 {
+    int32_t ids[16];
+    float probs[16];
+};
+
+inline uint64_t draft_mix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline double draft_uniform01(uint64_t seed, uint64_t pos, uint64_t salt) noexcept {
+    const uint64_t h = draft_mix64(seed ^ (pos * 0x9e3779b97f4a7c15ULL) ^ salt);
+    return (static_cast<double>(h >> 11) + 0.5) * 0x1p-53;
+}
+
 inline float cpu_bf16_to_f32(uint16_t raw) noexcept {
     const uint32_t bits = static_cast<uint32_t>(raw) << 16;
     float f = 0.0f;
@@ -187,6 +204,119 @@ inline void cpu_dflash_selector_chain15(
         anchor_id, rank, vocab, cand_cnt, 15);
 }
 
+template <typename CandT>
+inline void cpu_dflash_selector_sample_chain(
+    const uint16_t* h_sel_pred,
+    const uint16_t* h_sel_succ,
+    const CandT* cand,
+    const float* gate,
+    int32_t* out_ids,
+    DraftQ16* out_q,
+    int32_t anchor_id,
+    int rank,
+    int vocab,
+    const uint8_t* cand_cnt,
+    int n_steps,
+    float temp,
+    uint64_t seed,
+    uint64_t pos_base,
+    float q_temp_scale,
+    float dot_scale,
+    int q_topk) noexcept {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    const int32_t safe_anchor = (anchor_id >= 0 && anchor_id < vocab) ? anchor_id : 0;
+    out_ids[0] = safe_anchor;
+    const bool can_sample = (temp > 1e-6f) && (q_temp_scale > 1e-6f) && (vocab > 0);
+    const double inv_t = can_sample ? (1.0 / (static_cast<double>(temp) * static_cast<double>(q_temp_scale))) : 0.0;
+    int32_t pred_id = safe_anchor;
+    for (int r = 0; r < n_steps; ++r) {
+        int row_cnt = cand_cnt ? static_cast<int>(cand_cnt[r]) : 16;
+        if (row_cnt < 0) row_cnt = 0;
+        if (row_cnt > 16) row_cnt = 16;
+        float scores[16];
+        bool valid[16];
+        const uint16_t* pred_row = (h_sel_pred && rank > 0)
+            ? (h_sel_pred + static_cast<size_t>(pred_id) * static_cast<size_t>(rank)) : nullptr;
+        const float* gate_row = (gate && rank > 0)
+            ? (gate + static_cast<size_t>(r) * static_cast<size_t>(rank)) : nullptr;
+        for (int c = 0; c < 16; ++c) {
+            if (!cand || c >= row_cnt) { valid[c] = false; scores[c] = neg_inf; continue; }
+            const CandT& succ = cand[r * 16 + c];
+            const bool ok = (succ.id >= 0 && succ.id < vocab && !std::isnan(succ.score));
+            valid[c] = ok;
+            if (!ok) { scores[c] = neg_inf; continue; }
+            const uint16_t* succ_row = (h_sel_succ && rank > 0)
+                ? (h_sel_succ + static_cast<size_t>(succ.id) * static_cast<size_t>(rank)) : nullptr;
+            const float dot = cpu_dflash_bilinear_dot32(pred_row, succ_row, gate_row, rank);
+            scores[c] = succ.score + dot_scale * dot;
+        }
+        double qw[16];
+        for (int c = 0; c < 16; ++c) qw[c] = 0.0;
+        if (q_topk > 0) {
+            // Uniform proposal over the q_topk highest-scoring valid candidates.
+            bool used[16] = {};
+            const int kq = std::min(q_topk, 16);
+            int picked = 0;
+            for (int r = 0; r < kq; ++r) {
+                int best_c = -1;
+                for (int c = 0; c < 16; ++c) {
+                    if (!valid[c] || used[c]) continue;
+                    if (best_c < 0 || scores[c] > scores[best_c]) best_c = c;
+                }
+                if (best_c < 0) break;
+                used[best_c] = true;
+                qw[best_c] = 1.0;
+                ++picked;
+            }
+            if (picked <= 0) {
+                for (int c = 0; c < 16; ++c) if (valid[c]) { qw[c] = 1.0; ++picked; break; }
+            }
+        } else {
+            float max_sc = neg_inf;
+            for (int c = 0; c < 16; ++c) if (valid[c] && scores[c] > max_sc) max_sc = scores[c];
+            for (int c = 0; c < 16; ++c) {
+                if (!valid[c]) continue;
+                double e = 0.0;
+                if (can_sample && std::isfinite(max_sc)) {
+                    const double d = (static_cast<double>(scores[c]) - static_cast<double>(max_sc)) * inv_t;
+                    e = std::exp(std::max(-80.0, d));
+                }
+                qw[c] = e;
+            }
+            double sum_e = 0.0;
+            for (int c = 0; c < 16; ++c) sum_e += qw[c];
+            if (!(sum_e > 0.0)) {
+                for (int c = 0; c < 16; ++c) if (valid[c]) qw[c] = 1.0;
+            }
+        }
+        double total = 0.0;
+        for (int c = 0; c < 16; ++c) total += qw[c];
+        int chosen = -1;
+        if (total > 0.0) {
+            const double u = draft_uniform01(seed, pos_base + static_cast<uint64_t>(r), 0xD1A6F00DULL) * total;
+            double acc = 0.0;
+            for (int c = 0; c < 16; ++c) {
+                if (qw[c] <= 0.0) continue;
+                chosen = c;
+                acc += qw[c];
+                if (acc >= u) break;
+            }
+        }
+        if (chosen < 0) {
+            for (int c = 0; c < 16; ++c) if (valid[c]) { chosen = c; break; }
+        }
+        for (int c = 0; c < 16; ++c) {
+            out_q[r].ids[c] = (cand && c < row_cnt && valid[c]) ? cand[r * 16 + c].id : 0;
+            out_q[r].probs[c] = (total > 0.0 && qw[c] > 0.0) ? static_cast<float>(qw[c] / total) : 0.0f;
+        }
+        int32_t tok = 0;
+        if (chosen >= 0) tok = cand[r * 16 + chosen].id;
+        if (tok < 0 || tok >= vocab) tok = 0;
+        out_ids[r + 1] = tok;
+        pred_id = tok;
+    }
+}
+
 // Lightweight stateful Host-RAM selector holding non-owning or owned BF16 tables.
 class HostDFlashSelector {
 public:
@@ -244,6 +374,26 @@ public:
         cpu_dflash_selector_chain15<CandT>(
             pred_, succ_, cand, gate, out_ids, out_cand_q,
             anchor_id, rank_, vocab_, cand_cnt);
+    }
+
+    template <typename CandT>
+    void sample_chain(
+        const CandT* cand,
+        const float* gate,
+        int32_t* out_ids,
+        DraftQ16* out_q,
+        int32_t anchor_id,
+        const uint8_t* cand_cnt,
+        int steps,
+        float temp,
+        uint64_t seed,
+        uint64_t pos_base,
+        float q_temp_scale,
+        float dot_scale,
+        int q_topk) const noexcept {
+        cpu_dflash_selector_sample_chain<CandT>(
+            pred_, succ_, cand, gate, out_ids, out_q,
+            anchor_id, rank_, vocab_, cand_cnt, steps, temp, seed, pos_base, q_temp_scale, dot_scale, q_topk);
     }
 
 private:

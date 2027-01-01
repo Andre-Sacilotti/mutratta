@@ -9172,4 +9172,82 @@ inline void launch_gather_embed_one_f32(
                 emb_table, emb_qtype, d_tok_id, out_f32, n_embd, vocab_size);
 }
 
+
+// Extract normalized top-k sampling probabilities after temperature / top-k / top-p / min-p filtering.
+// Output layout: row-major [rows][64]; unused slots have id=-1, prob=0.
+__global__ void __launch_bounds__(256) k_target_topk64_probs(
+    const float* __restrict__ logits,
+    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_probs) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* lr = logits + static_cast<size_t>(row) * static_cast<size_t>(vocab);
+    __shared__ DraftCand s_wtop[8][64];
+    __shared__ float s_prob[64];
+    __shared__ int s_nkeep;
+    int32_t* oid = out_ids + static_cast<size_t>(row) * 64u;
+    float* opr = out_probs + static_cast<size_t>(row) * 64u;
+    if (!(top_k > 0 && top_k <= 64 && top_k < vocab)) {
+        if (tid == 0) {
+            for (int j = 0; j < 64; ++j) { oid[j] = -1; opr[j] = 0.0f; }
+        }
+        return;
+    }
+    block_extract_top64(lr, vocab, top_k, s_wtop);
+    if (tid == 0) {
+        const float row_max = s_wtop[0][0].score;
+        if (isnan(row_max) || row_max <= -INFINITY) {
+            s_nkeep = 0;
+        } else {
+            const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
+            int n_keep = 0;
+            for (int j = 0; j < top_k; ++j) {
+                const DraftCand c = s_wtop[0][j];
+                if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
+                if (j > 0 && c.score < min_cut) break;
+                s_prob[j] = safe_logit_weight_f(c.score, row_max, inv_temp);
+                ++n_keep;
+            }
+            double z = 0.0;
+            for (int j = 0; j < n_keep; ++j) z += static_cast<double>(s_prob[j]);
+            if (top_p < 1.0f && z > 0.0 && n_keep > 1) {
+                double cum = 0.0;
+                int keep_p = 0;
+                for (int j = 0; j < n_keep; ++j) {
+                    cum += static_cast<double>(s_prob[j]);
+                    keep_p = j + 1;
+                    if (cum >= static_cast<double>(top_p) * z) break;
+                }
+                n_keep = keep_p;
+            }
+            double total = 0.0;
+            for (int j = 0; j < n_keep; ++j) total += static_cast<double>(s_prob[j]);
+            const float inv_z = (total > 0.0) ? static_cast<float>(1.0 / total) : 0.0f;
+            for (int j = 0; j < 64; ++j) {
+                if (j < n_keep) {
+                    oid[j] = s_wtop[0][j].id;
+                    opr[j] = s_prob[j] * inv_z;
+                } else {
+                    oid[j] = -1;
+                    opr[j] = 0.0f;
+                }
+            }
+            s_nkeep = n_keep;
+        }
+        if (s_nkeep == 0) {
+            for (int j = 0; j < 64; ++j) { oid[j] = -1; opr[j] = 0.0f; }
+        }
+    }
+}
+
+inline void launch_target_topk64_probs(
+    const float* logits, int rows, int vocab, float inv_temp,
+    int top_k, float top_p, float min_p,
+    int32_t* out_ids, float* out_probs, cudaStream_t stream) {
+    if (rows <= 0 || !logits || !out_ids || !out_probs) return;
+    k_target_topk64_probs<<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+        logits, vocab, inv_temp, top_k, top_p, min_p, out_ids, out_probs);
+}
+
 } // namespace strata::glimmer::kernels
